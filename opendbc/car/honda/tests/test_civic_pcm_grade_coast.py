@@ -38,8 +38,8 @@ def packets(reason=None, eligible=True, overspeed=0., speed=28.):
         cs.stockAeb = True
       elif reason == 'stop':
         cc.actuators.longControlState = structs.CarControl.Actuators.LongControlState.stopping
-      elif reason == 'slowdown':
-        cc.actuators.accel = -.30
+      elif reason == 'fade':
+        cc.actuators.accel = sum(civic_pcm.GRADE_FADE) / 2
       elif reason == 'release':
         cc.actuators.accel = -.50
     _, outgoing = ci.apply(cc.as_reader(), sp, now)
@@ -96,7 +96,7 @@ def test_wire_target_lifts_progressively_without_cutting_requested_mid_speed_acc
 
 def test_brake_onset_waits_for_eight_counts_on_a_soft_request_with_a_lead():
   # 7 counts would only zero the PCM target; the same request with a larger demand brakes at once.
-  def first(grade):
+  def first(grade, request=-.05):
     ci, _ = interface(mvl=True, pedal_law=True, learning=True)
     cs = ci.CS.out
     cs.vEgo, cs.canValid, cs.cruiseState.speed = 28., True, 28.
@@ -104,7 +104,7 @@ def test_brake_onset_waits_for_eight_counts_on_a_soft_request_with_a_lead():
     out = {}
     for tick in range(90):
       now = START + 10_000_000 * tick
-      cc, sp = control(-.05), reference(28., now)
+      cc, sp = control(request), reference(28., now)
       sp.leadOne.status = True
       cc.orientationNED = [0., math.asin(grade / 9.81), 0.]
       _, outgoing = ci.apply(cc.as_reader(), sp, now)
@@ -119,12 +119,27 @@ def test_brake_onset_waits_for_eight_counts_on_a_soft_request_with_a_lead():
   assert not any(v for k, v in small.items() if k != 'target') and small['target'] > 0
   counts = [v for k, v in sorted((k, v) for k, v in large.items() if k != 'target') if v]
   assert counts and counts[0] >= civic_pcm.BRAKE_ONSET_COUNTS and large['target'] == 0
+  # With a lead a request below SOFT_REQUEST is never held back: 7 counts at -0.40 m/s2 go out as before.
+  below = first(-.35, request=-.40)
+  assert max(v for k, v in below.items() if k != 'target') == 7 and below['target'] == 0
 
 
-@pytest.mark.parametrize('reason', ['lead', 'hud_lead', 'producer_veto', 'stale', 'invalid', 'brake', 'aeb', 'stop', 'slowdown', 'release'])
+@pytest.mark.parametrize('reason', ['lead', 'hud_lead', 'producer_veto', 'stale', 'invalid', 'brake', 'aeb', 'stop', 'release'])
 def test_grade_allowance_drops_at_first_brake_packet_on_veto(reason):
   before, _ = packets(reason, eligible=False)
   after, prop = packets(reason)
   assert after[38] == 0 < before[38]
   assert after[40] == before[40] > 0
   assert prop[40] == (0, 0)
+
+
+def test_grade_allowance_fades_out_between_a_soft_request_and_the_planner_floor():
+  # Half way down the fade about half of the grade's part is back, and the brake does not step
+  # between frames: as a switch this was zero on one side of -0.30 m/s2 and everything on the other.
+  # 'release' above is the other end: at the cruise planner's lowest request nothing is held back.
+  full, _ = packets('fade', eligible=False)
+  faded, prop = packets('fade')
+  assert 0 < faded[80] < full[80] and abs(faded[80] - full[80] / 2) <= 2
+  assert prop[80] == (0, 0)
+  on = [faded[tick] for tick in sorted(faded) if tick >= 40]
+  assert all(abs(b - a) <= 16 for a, b in zip(on, on[1:], strict=False))

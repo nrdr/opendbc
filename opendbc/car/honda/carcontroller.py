@@ -1418,12 +1418,11 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
                 apply_brake += self.civic_wind_trial.update(now_nanos, eligible, actuators.accel, CS.out.aEgo, pre_wind, apply_brake)
               if self.civic_pedal_law is not None and self.civic_pcm_speed_control and actuators.longControlState == LongCtrlState.pid:
                 if (apply_brake > 0 and coast_eligible and pcm_reference is not None and not pcm_cancel_cmd and not self.launch_active
-                    and self.civic_wind_trial is None and hill_brake < 0. and actuators.accel > civic_pcm.SOFT_REQUEST and self.brake_last < .95
-                    and -actuators.accel / 4.8 <= civic_pcm.road_load_fraction(CS.out.vEgo)):
-                  # Grade alone asked for friction. The PCM target is left to the pedal-like law:
-                  # zeroing it here released the throttle at once while the brake was held back.
-                  apply_brake = civic_pcm.grade_brake_counts(apply_brake, CS.out.vEgo, CC_SP.civicPcmCruiseSpeed)
-                apply_brake = civic_pcm.brake_onset_counts(apply_brake, self.apply_brake_last, actuators.accel, CS.out.vEgo)
+                    and self.civic_wind_trial is None and self.brake_last < .95):
+                  # Free cruise: the grade's share of the command is held back, by an amount that is
+                  # continuous in the request, the grade and the overspeed. The PCM target is left to the law.
+                  apply_brake = civic_pcm.grade_brake_counts(apply_brake, CS.out.vEgo, CC_SP.civicPcmCruiseSpeed, actuators.accel, hill_brake)
+                apply_brake = civic_pcm.brake_onset_counts(apply_brake, self.apply_brake_last, actuators.accel, CS.out.vEgo, coast_eligible)
             pump_on, self.last_pump_ts = brake_pump_hysteresis(apply_brake, self.apply_brake_last, self.last_pump_ts, ts)
 
             # limit brake release to 32 units per frame to match factory

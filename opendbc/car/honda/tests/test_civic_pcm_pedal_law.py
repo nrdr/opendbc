@@ -141,21 +141,66 @@ def test_low_speed_blend_and_gap_reset():
   assert math.isclose(law.accel, .4)
 
 
-def test_grade_only_counts_scale_in_above_two_mph_over_the_cruise_speed():
+HILL = -.8  # m/s2, the grade term of an 8% downhill
+
+
+def test_grade_part_is_held_back_on_a_soft_request_and_returns_with_overspeed():
   f, mph = civic_pcm.grade_brake_counts, civic_pcm.MPH_TO_MS
-  assert f(20, SPEED + 2 * mph, SPEED) == 0
-  assert f(20, SPEED + 2.25 * mph, SPEED) in (9, 10)
-  assert f(20, SPEED + 2.6 * mph, SPEED) == 20
+  assert f(20, SPEED + 2 * mph, SPEED, -.1, HILL) == 0
+  assert f(20, SPEED + 2.25 * mph, SPEED, -.1, HILL) in (9, 10)
+  assert f(20, SPEED + 2.6 * mph, SPEED, -.1, HILL) == 20
+  assert f(20, SPEED, SPEED, civic_pcm.SOFT_REQUEST, HILL) == 0
   for cruise in (0., float('nan'), 255 / 3.6):
-    assert f(20, SPEED, cruise) == 20
-  assert f(20, 9.9, 9.) == 20  # below the pedal-like law's full-weight speed
+    assert f(20, SPEED, cruise, -.1, HILL) == 20
+  assert f(20, 10., 9., -.1, HILL) == 20 and f(20, 12., 12., -.1, HILL) == 10  # comes in between 10 and 14 m/s
+  assert f(20, SPEED, SPEED, -.1, 0.) == 20 and f(20, SPEED, SPEED, -.1, .3) == 20  # level or uphill: none of it is the grade's
+  assert f(20, SPEED, SPEED, float('nan'), HILL) == 20
 
 
-def test_first_brake_command_waits_for_eight_counts_only_on_a_soft_request():
+def ordinary(speed, request, hill):
+  """The controller's command before the allowance, at brake gain 1: demand beyond road load, in counts."""
+  return int(256 * max(-(request + hill) / 4.8 - road_load_fraction(speed), 0.))
+
+
+def test_grade_allowance_fades_with_the_request_and_never_steps():
+  # As a switch at SOFT_REQUEST this pulsed the brake between zero and the full command (routes 37 and 39).
+  f, mph = civic_pcm.grade_brake_counts, civic_pcm.MPH_TO_MS
+  fixed = [f(40, SPEED, SPEED, -x / 1000, HILL) for x in range(901)]
+  assert fixed[0] == 0 and fixed[300] == 0 and fixed[400] in (19, 20) and fixed[500] == 40 and fixed[900] == 40
+  assert all(0 <= b - a <= 1 for a, b in zip(fixed, fixed[1:], strict=False))
+  # With the command the controller would form at each point: no step along the request, the speed
+  # (through 10 m/s, where it used to switch on), the grade (through level) or the overspeed.
+  sweeps = ([(SPEED, SPEED, -x / 1000, HILL) for x in range(901)],
+            [(8. + x / 100, 8. + x / 100, -.2, HILL) for x in range(3000)],
+            [(SPEED, SPEED, -.45, .2 - x / 1000) for x in range(2000)],
+            [(13., 13., -.45, .2 - x / 1000) for x in range(2000)],  # a command already above zero on level ground
+            [(SPEED + x * mph / 1000, SPEED, -.45, HILL) for x in range(3000)],
+            [(13., 13., -x / 1000, HILL) for x in range(901)])
+  for sweep in sweeps:
+    out = [f(ordinary(speed, request, hill), speed, cruise, request, hill) for speed, cruise, request, hill in sweep]
+    assert max(out) > 30 and all(abs(b - a) <= 2 for a, b in zip(out, out[1:], strict=False))  # 2: both integer truncations
+    assert all(o <= ordinary(speed, request, hill) for o, (speed, _, request, hill) in zip(out, sweep, strict=True))
+
+
+def test_level_ground_part_of_the_command_is_never_held_back():
+  f = civic_pcm.grade_brake_counts
+  speed, request = 14., -.28  # road load here is 0.26 m/s2: this request asks for more than coasting gives
+  road = road_load_fraction(speed)
+  total, level = -(request + HILL) / 4.8 - road, -request / 4.8 - road
+  assert level > 0 and f(1000, speed, speed, request, HILL) in (int(1000 * level / total), int(1000 * level / total) + 1)
+  # Continuous where the request crosses the road-load line, which was the second switch.
+  line = -4.8 * road
+  assert abs(f(1000, speed, speed, line - .001, HILL) - f(1000, speed, speed, line + .001, HILL)) <= 2
+
+
+def test_first_brake_command_waits_for_eight_counts():
   f = civic_pcm.brake_onset_counts
-  assert [f(c, 0, -.1, SPEED) for c in (0, 1, 7, 8, 40)] == [0, 0, 0, 8, 40]
-  assert [f(c, 12, -.1, SPEED) for c in (1, 7)] == [1, 7]  # once on, unchanged down to zero
-  assert f(1, 0, -.29, SPEED) == 0
-  assert f(1, 0, civic_pcm.SOFT_REQUEST, SPEED) == 1  # a planner slowdown is never held back
-  assert f(1, 0, -2., SPEED) == 1
-  assert f(3, 0, 0., 9.9) == 3  # below the pedal-like law's full-weight speed
+  for free in (False, True):
+    assert [f(c, 0, -.1, SPEED, free) for c in (0, 1, 7, 8, 40)] == [0, 0, 0, 8, 40]
+    assert [f(c, 12, -.1, SPEED, free) for c in (1, 7)] == [1, 7]  # once on, unchanged down to zero
+    assert f(1, 0, civic_pcm.HARD_SLOWDOWN, SPEED, free) == 1 and f(1, 0, -2., SPEED, free) == 1
+    assert f(3, 0, 0., 9.9, free) == 3  # below the pedal-like law's full-weight speed
+  # Outside free cruise a request at or below SOFT_REQUEST is never held back, as before.
+  assert f(1, 0, civic_pcm.SOFT_REQUEST, SPEED) == 1 and f(7, 0, -.45, SPEED) == 7
+  # In free cruise the command rises from zero across SOFT_REQUEST: no line there for the brake to pulse across.
+  assert f(1, 0, civic_pcm.SOFT_REQUEST, SPEED, True) == 0 and f(7, 0, -.45, SPEED, True) == 0

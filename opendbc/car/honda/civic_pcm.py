@@ -226,10 +226,16 @@ LEAD_RATE = 2.0 / 3.6  # m/s per second: 0.2 km/h per 10 Hz ACC_HUD interval
 # Any brake command zeroes the PCM target and lights the brake lamps. On routes 35/36
 # 34 of 74 brake episodes never exceeded 7 counts (about 0.09 m/s2).
 BRAKE_ONSET_COUNTS = 8
-SOFT_REQUEST = -0.30  # m/s2; below this the planner is slowing the car and nothing is held back
+SOFT_REQUEST = -0.30  # m/s2; down to here the planner request is treated as holding speed, not slowing
 MPH_TO_MS = 0.44704
 ACCEL_FILTER_SECONDS = 0.3
 HARD_SLOWDOWN = -0.5  # m/s2; at or below this the throttle is released at once, as before
+# Requests between which the grade allowance fades out: all of it down to the first, none at the
+# second, which is also the lowest request the cruise planner makes. As a switch at SOFT_REQUEST
+# it pulsed the brake between zero and the full command: on routes 37/39 the planner asked for
+# -0.30 m/s2 at 0.7 mph over the cruise speed and the car sat on that line (47 of 62 onsets).
+GRADE_FADE = (SOFT_REQUEST, HARD_SLOWDOWN)
+GRADE_SPEED = (10.0, 14.0)  # m/s; the allowance comes in between these instead of at the first
 
 
 def _interp(x: float, xs: tuple[float, ...], ys: tuple[float, ...]) -> float:
@@ -250,22 +256,36 @@ def accel_ceiling(speed: float) -> float:
   return _interp(speed, ACCEL_CEILING_BP, ACCEL_CEILING)
 
 
-def grade_brake_counts(counts: int, speed: float, cruise: float) -> int:
-  """Brake command when grade alone asks for it in free cruise: none up to 2 mph over
-  the cruise speed, all of it from 2.5 mph. Never more than the ordinary command."""
-  if not (PEDAL_LAW_SPEED[1] <= speed < 50.0 and 5.0 < cruise <= 169 / 3.6):
+def grade_brake_counts(counts: int, speed: float, cruise: float, request: float, hill: float) -> int:
+  """Brake command in free cruise on a downhill, with the grade's part of it held back.
+
+  The part level ground would ask for is always kept. The grade's part is held back in
+  full down to the first GRADE_FADE request, fading to none at the second, and is returned
+  between 2.0 and 2.5 mph over the cruise speed. Every term is continuous: the command
+  does not step while its inputs move smoothly, and it is never increased.
+  """
+  if not (GRADE_SPEED[0] < speed < 50.0 and 5.0 < cruise <= 169 / 3.6 and math.isfinite(request) and hill < 0.):
     return counts
-  excess = (speed - cruise) / MPH_TO_MS - 2.0
-  return counts if excess >= 0.5 else int(counts * max(0., excess / 0.5))
+  road = road_load_fraction(speed)
+  total = -(request + hill) / 4.8 - road
+  level = max(-request / 4.8 - road, 0.)
+  if total <= level:
+    return counts
+  held = min(max((request - GRADE_FADE[1]) / (GRADE_FADE[0] - GRADE_FADE[1]), 0.), 1.)
+  held *= 1. - min(max(((speed - cruise) / MPH_TO_MS - 2.0) / 0.5, 0.), 1.)
+  held *= min((speed - GRADE_SPEED[0]) / (GRADE_SPEED[1] - GRADE_SPEED[0]), 1.)
+  return int(counts * (1. - held * (1. - level / total)))
 
 
-def brake_onset_counts(counts: int, previous: int, request: float, speed: float) -> int:
+def brake_onset_counts(counts: int, previous: int, request: float, speed: float, free_cruise: bool = False) -> int:
   """Hold back a first brake command too small to slow the car.
 
-  Applies while the planner request is above SOFT_REQUEST and the pedal-like law has
-  full weight. Once the brake is on, the command passes unchanged down to zero.
+  Applies while the pedal-like law has full weight and the request is above SOFT_REQUEST; in
+  free cruise, where the command now rises from zero across that request, down to
+  HARD_SLOWDOWN. Once the brake is on, the command passes unchanged down to zero.
   """
-  if previous == 0 and counts < BRAKE_ONSET_COUNTS and request > SOFT_REQUEST and speed >= PEDAL_LAW_SPEED[1]:
+  soft = HARD_SLOWDOWN if free_cruise else SOFT_REQUEST
+  if previous == 0 and counts < BRAKE_ONSET_COUNTS and request > soft and speed >= PEDAL_LAW_SPEED[1]:
     return 0
   return counts
 
