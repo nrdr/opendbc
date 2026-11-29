@@ -1416,14 +1416,14 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
                 scale = self.params.NIDEC_BRAKE_MAX
                 pre_wind = min(self.brake_last * scale, apply_brake + wind_brake * scale, scale - 1)
                 apply_brake += self.civic_wind_trial.update(now_nanos, eligible, actuators.accel, CS.out.aEgo, pre_wind, apply_brake)
-              if (apply_brake > 0 and self.civic_pedal_law is not None and self.civic_pcm_speed_control and coast_eligible
-                  and pcm_reference is not None and not pcm_cancel_cmd and not self.launch_active and self.civic_wind_trial is None
-                  and hill_brake < 0. and actuators.accel > -.30 and self.brake_last < .95
-                  and -actuators.accel / 4.8 <= civic_pcm.road_load_fraction(CS.out.vEgo)):
-                # The ordinary path requested friction. Even when allowing the road
-                # grade to coast, do NOT convert the withheld brake into propulsion.
-                pcm_speed, self.new_accel = 0., 0
-                apply_brake = civic_pcm.grade_brake_counts(apply_brake, self.apply_brake_last, CS.out.vEgo, CC_SP.civicPcmCruiseSpeed)
+              if self.civic_pedal_law is not None and self.civic_pcm_speed_control and actuators.longControlState == LongCtrlState.pid:
+                if (apply_brake > 0 and coast_eligible and pcm_reference is not None and not pcm_cancel_cmd and not self.launch_active
+                    and self.civic_wind_trial is None and hill_brake < 0. and actuators.accel > civic_pcm.SOFT_REQUEST and self.brake_last < .95
+                    and -actuators.accel / 4.8 <= civic_pcm.road_load_fraction(CS.out.vEgo)):
+                  # Grade alone asked for friction. The PCM target is left to the pedal-like law:
+                  # zeroing it here released the throttle at once while the brake was held back.
+                  apply_brake = civic_pcm.grade_brake_counts(apply_brake, CS.out.vEgo, CC_SP.civicPcmCruiseSpeed)
+                apply_brake = civic_pcm.brake_onset_counts(apply_brake, self.apply_brake_last, actuators.accel, CS.out.vEgo)
             pump_on, self.last_pump_ts = brake_pump_hysteresis(apply_brake, self.apply_brake_last, self.last_pump_ts, ts)
 
             # limit brake release to 32 units per frame to match factory

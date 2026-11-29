@@ -4,6 +4,7 @@ import math
 import pytest
 
 from opendbc.car import structs
+from opendbc.car.honda import civic_pcm
 from opendbc.car.honda.tests.test_civic_pcm import control, interface
 from opendbc.car.honda.tests.test_civic_pcm_speed_control import START, reference
 
@@ -51,13 +52,17 @@ def packets(reason=None, eligible=True, overspeed=0., speed=28.):
   return brakes, propulsion
 
 
-def test_grade_only_brake_window_does_not_send_gas_instead():
-  baseline, _ = packets(eligible=False)
+def test_grade_only_brake_window_leaves_the_pcm_target_to_the_pedal_law():
+  baseline, zeroed = packets(eligible=False)
   assert baseline[30] > 0
+  assert all(pair == (0, 0) for tick, pair in zeroed.items() if baseline[tick])
+  ceiling = int(198 * .08 / civic_pcm.accel_ceiling(28.))
   for excess in (-.6, 0., .85, .894):
     brakes, prop = packets(overspeed=excess)
     assert not any(brakes.values())
-    assert all(pair == (0, 0) for tick, pair in prop.items() if baseline[tick])
+    # Holding the brake back does not release the throttle, and adds no gas beyond the request's.
+    assert all(speed > 0 for speed, _ in prop.values())
+    assert max(gas for _, gas in prop.values()) == ceiling == prop[80][1]
   middle, _ = packets(overspeed=1.02)
   assert 0 < middle[80] < baseline[80]
   assert packets(overspeed=1.2)[0] == baseline
@@ -81,8 +86,39 @@ def test_wire_target_lifts_progressively_without_cutting_requested_mid_speed_acc
   assert all(abs(v - 64.) < .02 for v, _ in wire[:20])  # uncapped request; no mid-speed chops
   assert wire[19][1] == ci.CC.params.NIDEC_GAS_MAX
   assert 0 < wire[30][1] < wire[19][1]
-  assert all(0 < prev[0] - cur[0] <= .22 for prev, cur in zip(wire[19:48], wire[20:49], strict=True))
+  # Lift-off starts just over the PCM's acceleration-mode line (its own speed + 2 km/h), then ramps.
+  frame = 15. * 3.6 * .981 * 1.041
+  assert abs(wire[20][0] - (frame + 2.)) < .03
+  assert all(0 <= prev[0] - cur[0] <= .22 for prev, cur in zip(wire[20:48], wire[21:49], strict=True))
+  assert abs(wire[48][0] - (frame - 1.)) < .02
   assert wire[-1] == (0., 0)
+
+
+def test_brake_onset_waits_for_eight_counts_on_a_soft_request_with_a_lead():
+  # 7 counts would only zero the PCM target; the same request with a larger demand brakes at once.
+  def first(grade):
+    ci, _ = interface(mvl=True, pedal_law=True, learning=True)
+    cs = ci.CS.out
+    cs.vEgo, cs.canValid, cs.cruiseState.speed = 28., True, 28.
+    ci.CS.lowspeed_source = 28. * 3.6 * .981
+    out = {}
+    for tick in range(90):
+      now = START + 10_000_000 * tick
+      cc, sp = control(-.05), reference(28., now)
+      sp.leadOne.status = True
+      cc.orientationNED = [0., math.asin(grade / 9.81), 0.]
+      _, outgoing = ci.apply(cc.as_reader(), sp, now)
+      for addr, data, _ in outgoing:
+        if addr == 0x1fa:
+          out[tick] = (data[0] << 2) | (data[1] >> 6)
+        elif addr == 0x30c and tick == 80:
+          out['target'] = int.from_bytes(data[:2], 'big')
+    return out
+  # Road load at 28 m/s is 0.118 of 4.8 m/s2: -0.70 m/s2 of grade leaves 7 counts, -1.05 over twenty.
+  small, large = first(-.70), first(-1.05)
+  assert not any(v for k, v in small.items() if k != 'target') and small['target'] > 0
+  counts = [v for k, v in sorted((k, v) for k, v in large.items() if k != 'target') if v]
+  assert counts and counts[0] >= civic_pcm.BRAKE_ONSET_COUNTS and large['target'] == 0
 
 
 @pytest.mark.parametrize('reason', ['lead', 'hud_lead', 'producer_veto', 'stale', 'invalid', 'brake', 'aeb', 'stop', 'slowdown', 'release'])

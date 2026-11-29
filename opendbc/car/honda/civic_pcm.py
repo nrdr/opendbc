@@ -218,8 +218,15 @@ ACCEL_CEILING = (0.76, 0.707, 0.630, 0.598, 0.565, 0.511, 0.489)  # m/s2
 # the first speed and blended out linearly up to the second.
 PEDAL_LAW_SPEED = (6.0, 10.0)  # m/s
 ACCEL_MODE_LEAD = 10.0 / 3.6  # m/s above speed; holds the PCM in its acceleration mode
+# The PCM leaves its acceleration mode 1.5 km/h above its own speed. Above that line the
+# target has no effect on throttle, so a lift-off ramp starts just over it.
+HOLD_BAND_EDGE = 2.0 / 3.6  # m/s above the PCM's own speed
 SHED_GAIN = 10.0 / 3.6  # m/s of speed lead per m/s2 of acceleration error
 LEAD_RATE = 2.0 / 3.6  # m/s per second: 0.2 km/h per 10 Hz ACC_HUD interval
+# Any brake command zeroes the PCM target and lights the brake lamps. On routes 35/36
+# 34 of 74 brake episodes never exceeded 7 counts (about 0.09 m/s2).
+BRAKE_ONSET_COUNTS = 8
+SOFT_REQUEST = -0.30  # m/s2; below this the planner is slowing the car and nothing is held back
 MPH_TO_MS = 0.44704
 ACCEL_FILTER_SECONDS = 0.3
 HARD_SLOWDOWN = -0.5  # m/s2; at or below this the throttle is released at once, as before
@@ -243,15 +250,24 @@ def accel_ceiling(speed: float) -> float:
   return _interp(speed, ACCEL_CEILING_BP, ACCEL_CEILING)
 
 
-def grade_brake_counts(counts: int, previous: int, speed: float, cruise: float) -> int:
-  """Only for confirmed grade-only free cruise. Never increase the ordinary brake command."""
+def grade_brake_counts(counts: int, speed: float, cruise: float) -> int:
+  """Brake command when grade alone asks for it in free cruise: none up to 2 mph over
+  the cruise speed, all of it from 2.5 mph. Never more than the ordinary command."""
   if not (PEDAL_LAW_SPEED[1] <= speed < 50.0 and 5.0 < cruise <= 169 / 3.6):
     return counts
   excess = (speed - cruise) / MPH_TO_MS - 2.0
-  if excess >= 0.5:
-    return counts  # even a small sustained demand gets full authority
-  scaled = int(counts * max(0., excess / 0.5))
-  return 0 if previous == 0 and scaled < 8 else scaled
+  return counts if excess >= 0.5 else int(counts * max(0., excess / 0.5))
+
+
+def brake_onset_counts(counts: int, previous: int, request: float, speed: float) -> int:
+  """Hold back a first brake command too small to slow the car.
+
+  Applies while the planner request is above SOFT_REQUEST and the pedal-like law has
+  full weight. Once the brake is on, the command passes unchanged down to zero.
+  """
+  if previous == 0 and counts < BRAKE_ONSET_COUNTS and request > SOFT_REQUEST and speed >= PEDAL_LAW_SPEED[1]:
+    return 0
+  return counts
 
 
 class PedalLaw:
@@ -292,20 +308,26 @@ class PedalLaw:
     raw = transmission_kph / 3.6
     frame_known = speed > 0. and .93 * speed <= raw <= 1.03 * speed
     pcm_speed = raw * 1.041 if frame_known else speed
-    near_cap = free_cruise and 5. < pcm_set <= 169 / 3.6 and abs(pcm_speed - pcm_set) <= 1.5 / 3.6
+    # That estimate reads high and the broadcast set speed is rounded down: holding its
+    # set on routes 35/36 the PCM read 0.5 to 3.0 km/h above it (5th to 95th percentile).
+    over_set = (3.0 if frame_known else 1.5) / 3.6
+    near_cap = free_cruise and 5. < pcm_set <= 169 / 3.6 and -1.5 / 3.6 <= pcm_speed - pcm_set <= over_set
     error = request - self.accel  # deliberately uncapped, including below 47 mph
     if request < -.10 or (error < -.15 and not near_cap):
       self.shedding = True
     elif request >= 0. and (near_cap or error >= -.05):
       self.shedding = False
-    target = ACCEL_MODE_LEAD
     if self.shedding:
       offset = min(max(SHED_GAIN * error, -1.0 / 3.6 if frame_known else 0.), 0.)
       target = min(ACCEL_MODE_LEAD, pcm_speed - speed + offset)
-    self.lead += min(max(target - self.lead, -LEAD_RATE * dt), LEAD_RATE * dt)
-    # A material planner slowdown must not wait for the comfort ramp.
-    if request <= -.30:
-      self.lead = min(self.lead, target)
+      if frame_known:
+        self.lead = min(self.lead, max(target, pcm_speed - speed + HOLD_BAND_EDGE))
+      self.lead += min(max(target - self.lead, -LEAD_RATE * dt), LEAD_RATE * dt)
+      # A material planner slowdown must not wait for the comfort ramp.
+      if request <= SOFT_REQUEST:
+        self.lead = min(self.lead, target)
+    else:
+      self.lead = ACCEL_MODE_LEAD
     gas = gas_max * min(max(request / ceiling, 0.), 1.)
     if free_cruise and -.10 < request <= 0. and weight == 1.:
       # Taper only a pre-existing small allowance through zero; never create gas

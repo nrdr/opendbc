@@ -65,18 +65,37 @@ def test_table_scales_gas_but_cannot_trigger_liftoff_during_requested_accelerati
     assert math.isclose(settle(law, .2, 0., ticks=n)[1], 198 * .2 / accel_ceiling(SPEED))
 
 
-def test_liftoff_ramps_in_pcm_frame_and_ignores_small_errors():
+def test_liftoff_starts_at_the_edge_of_the_acceleration_band_and_ignores_small_errors():
   law = fresh(.3)
   opts = dict(transmission_kph=SPEED * 3.6 * .981)
+  frame = opts['transmission_kph'] * 1.041 / 3.6 - SPEED  # the PCM's own speed above vEgo
   assert settle(law, .2, .3, **opts)[0] == civic_pcm.ACCEL_MODE_LEAD
-  lead = law.lead
+  # The PCM ignores the target above its acceleration-mode line: no ramp is spent there.
+  lead = law.update(.05, .35, SPEED, True, **opts)[0]
+  assert math.isclose(lead, frame + civic_pcm.HOLD_BAND_EDGE - civic_pcm.LEAD_RATE * .01)
   for _ in range(60):  # Sample at the wire rate.
     new_lead = settle(law, .05, .35, ticks=10, **opts)[0]
     assert 0 <= lead - new_lead <= .2 / 3.6 + 1e-9
     lead = new_lead
-  assert math.isclose(SPEED + lead, opts['transmission_kph'] * 1.041 / 3.6 - 1. / 3.6)
-  assert settle(law, .4, .1, ticks=1, **opts)[0] < civic_pcm.ACCEL_MODE_LEAD
-  assert settle(law, -.2, 0., ticks=700, transmission_kph=float('nan'))[0] >= 0.
+  assert math.isclose(lead, frame - 1. / 3.6)
+  # The return to drive is not ramped.
+  assert law.update(.4, .1, SPEED, True, **opts)[0] == civic_pcm.ACCEL_MODE_LEAD
+
+
+def test_liftoff_without_the_pcm_frame_ramps_from_the_drive_lead_and_stays_at_or_above_speed():
+  law = fresh(.3)
+  settle(law, .2, .3)
+  lead = law.update(-.2, .3, SPEED, True, transmission_kph=float('nan'))[0]
+  assert math.isclose(lead, civic_pcm.ACCEL_MODE_LEAD - civic_pcm.LEAD_RATE * .01)
+  assert settle(law, -.2, 0., ticks=700, transmission_kph=float('nan'))[0] == 0.
+
+
+def test_material_slowdown_reaches_the_liftoff_target_at_once():
+  law = fresh(.3)
+  opts = dict(transmission_kph=SPEED * 3.6 * .981)
+  frame = opts['transmission_kph'] * 1.041 / 3.6 - SPEED
+  settle(law, .2, .3, **opts)
+  assert math.isclose(law.update(civic_pcm.SOFT_REQUEST, .3, SPEED, True, **opts)[0], frame - 1. / 3.6)
 
 
 def test_free_cruise_cap_is_not_a_veto_on_following_or_a_planner_slowdown():
@@ -85,6 +104,19 @@ def test_free_cruise_cap_is_not_a_veto_on_following_or_a_planner_slowdown():
     law = fresh(.4)
     settle(law, req, .4, free_cruise=free, **opts)
     assert law.shedding == sheds
+
+
+def test_free_cruise_cap_band_follows_the_high_reading_estimate():
+  kph = SPEED * 3.6 * .981
+  for over, at_cap in ((-2., False), (-1.4, True), (0., True), (2.9, True), (3.1, False)):
+    law = fresh(.4)
+    settle(law, .05, .4, free_cruise=True, transmission_kph=kph, pcm_set=kph * 1.041 / 3.6 - over / 3.6)
+    assert law.shedding != at_cap
+  # Without the PCM frame the estimate is wheel speed, which does not read high.
+  for over, at_cap in ((1.4, True), (1.6, False)):
+    law = fresh(.4)
+    settle(law, .05, .4, free_cruise=True, transmission_kph=float('nan'), pcm_set=SPEED - over / 3.6)
+    assert law.shedding != at_cap
 
 
 def test_zero_crossing_never_starts_gas_or_holds_it_for_a_material_request():
@@ -109,11 +141,21 @@ def test_low_speed_blend_and_gap_reset():
   assert math.isclose(law.accel, .4)
 
 
-def test_grade_only_counts_threshold_and_full_return():
+def test_grade_only_counts_scale_in_above_two_mph_over_the_cruise_speed():
   f, mph = civic_pcm.grade_brake_counts, civic_pcm.MPH_TO_MS
-  assert f(20, 0, SPEED + 2 * mph, SPEED) == 0
-  assert f(20, 0, SPEED + 2.25 * mph, SPEED) in (9, 10)
-  assert f(4, 0, SPEED + 2.4 * mph, SPEED) == 0
-  assert f(4, 0, SPEED + 2.6 * mph, SPEED) == 4
+  assert f(20, SPEED + 2 * mph, SPEED) == 0
+  assert f(20, SPEED + 2.25 * mph, SPEED) in (9, 10)
+  assert f(20, SPEED + 2.6 * mph, SPEED) == 20
   for cruise in (0., float('nan'), 255 / 3.6):
-    assert f(20, 0, SPEED, cruise) == 20
+    assert f(20, SPEED, cruise) == 20
+  assert f(20, 9.9, 9.) == 20  # below the pedal-like law's full-weight speed
+
+
+def test_first_brake_command_waits_for_eight_counts_only_on_a_soft_request():
+  f = civic_pcm.brake_onset_counts
+  assert [f(c, 0, -.1, SPEED) for c in (0, 1, 7, 8, 40)] == [0, 0, 0, 8, 40]
+  assert [f(c, 12, -.1, SPEED) for c in (1, 7)] == [1, 7]  # once on, unchanged down to zero
+  assert f(1, 0, -.29, SPEED) == 0
+  assert f(1, 0, civic_pcm.SOFT_REQUEST, SPEED) == 1  # a planner slowdown is never held back
+  assert f(1, 0, -2., SPEED) == 1
+  assert f(3, 0, 0., 9.9) == 3  # below the pedal-like law's full-weight speed
