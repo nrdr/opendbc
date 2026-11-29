@@ -480,6 +480,7 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     # Individual learners below still require authority over the command they fit.
     experimental_shaping = self.civic_pcm
     civic_coast_credit, civic_propulsion_fraction = 0.0, 1.0
+    coast_eligible = False
     pcm_learning = live.live_learning_gas and not self.ecu_matched_pcm and (not self.civic_pcm or (self.civic_pcm_speed_control and not (
       CS.out.gasPressed or CS.out.brakePressed or CS.out.stockAeb or CC.cruiseControl.cancel)))
     # Near set speed the PCM's own governor, not our request, can be limiting acceleration.
@@ -957,16 +958,13 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
             target = civic_pcm.speed_target(pcm_reference, propulsion_accel, sf_eff) if pcm_reference is not None else 0.0
             speed_lead = target - CS.out.vEgo
             if self.civic_pedal_law is not None:
-              # Above its blend speed the pedal-like law replaces the speed target with
-              # an acceleration command: a fixed lead while driving, a small
-              # error-proportional lead while lifting off. Freshness, override, stop and
-              # brake interlocks below still zero the command.
+              # Only the Experimental PCM path blends in this acceleration command.
               civic_law_lead, civic_law_gas, civic_law_weight, civic_law_release = self.civic_pedal_law.update(
                 float(actuators.accel), CS.out.aEgo, CS.out.vEgo,
                 active=bool(pcm_reference is not None and not civic_wait_for_drive and actuators.longControlState == LongCtrlState.pid
                             and not (CS.out.gasPressed or CS.out.brakePressed or CS.out.stockAeb)),
                 braking=self.apply_brake_last > 0, gas_max=self.params.NIDEC_GAS_MAX, tick=self.frame,
-                reference=pcm_reference,
+                transmission_kph=CS.lowspeed_source, pcm_set=CS.out.cruiseState.speed, free_cruise=coast_eligible, wire_gas=self.pcm_gas_sent,
               )
               speed_lead += civic_law_weight * (civic_law_lead - speed_lead)
           else:
@@ -1418,6 +1416,14 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
                 scale = self.params.NIDEC_BRAKE_MAX
                 pre_wind = min(self.brake_last * scale, apply_brake + wind_brake * scale, scale - 1)
                 apply_brake += self.civic_wind_trial.update(now_nanos, eligible, actuators.accel, CS.out.aEgo, pre_wind, apply_brake)
+              if (apply_brake > 0 and self.civic_pedal_law is not None and self.civic_pcm_speed_control and coast_eligible
+                  and pcm_reference is not None and not pcm_cancel_cmd and not self.launch_active and self.civic_wind_trial is None
+                  and hill_brake < 0. and actuators.accel > -.30 and self.brake_last < .95
+                  and -actuators.accel / 4.8 <= civic_pcm.road_load_fraction(CS.out.vEgo)):
+                # The ordinary path requested friction. Even when allowing the road
+                # grade to coast, do NOT convert the withheld brake into propulsion.
+                pcm_speed, self.new_accel = 0., 0
+                apply_brake = civic_pcm.grade_brake_counts(apply_brake, self.apply_brake_last, CS.out.vEgo, CC_SP.civicPcmCruiseSpeed)
             pump_on, self.last_pump_ts = brake_pump_hysteresis(apply_brake, self.apply_brake_last, self.last_pump_ts, ts)
 
             # limit brake release to 32 units per frame to match factory

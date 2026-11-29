@@ -34,9 +34,9 @@ def test_road_load_is_the_interceptor_wind_brake_curve_at_factor_one():
 def test_inactive_returns_no_authority_and_clears_state():
   law = PedalLaw()
   settle(law, 0.3, 0.1)
-  assert law.integral > 0.0
+  assert law.gas > 0.0
   assert law.update(0.3, 0.1, SPEED, False) == (0.0, 0.0, 0.0, False)
-  assert law.integral == 0.0 and not law.shedding and law.accel == 0.1
+  assert law.gas == 0.0 and not law.shedding and law.accel == 0.1
 
 
 def test_nonfinite_input_fails_closed():
@@ -56,99 +56,64 @@ def test_driving_holds_the_acceleration_mode_lead_and_scales_gas_with_the_reques
   assert low < gas / 2.5 and low < 0.25 * 198
 
 
-def test_request_beyond_the_ceiling_saturates_without_winding_up():
-  law = PedalLaw()
-  lead, gas, _, _ = settle(law, 2.0, 0.2, ticks=3000)
-  assert gas == 198 and lead == civic_pcm.ACCEL_MODE_LEAD
-  assert law.integral == 0.0
+def test_table_scales_gas_but_cannot_trigger_liftoff_during_requested_acceleration():
+  law = fresh(1.2)
+  lead, gas, _, _ = settle(law, 1.4, 1.2, speed=15.)
+  assert accel_ceiling(15.) < 1.2 and gas == 198 and lead == civic_pcm.ACCEL_MODE_LEAD
+  # Neither a persistent shortfall nor waiting longer adds an integral to the command.
+  for n in (5, 3000):
+    assert math.isclose(settle(law, .2, 0., ticks=n)[1], 198 * .2 / accel_ceiling(SPEED))
 
 
-def test_overshoot_sheds_inside_the_hold_band():
-  law = PedalLaw()
-  lead, gas, _, release = settle(law, 0.1, 0.4)
-  assert law.shedding and not release
-  assert math.isclose(lead, civic_pcm.SHED_GAIN * (0.1 - 0.4), rel_tol=0.02)
-  assert gas > 0.0
-  lead = settle(law, 0.0, 3.0)[0]
-  assert lead == civic_pcm.SHED_LEAD[0] and lead > -9.0 / 3.6
+def test_liftoff_ramps_in_pcm_frame_and_ignores_small_errors():
+  law = fresh(.3)
+  opts = dict(transmission_kph=SPEED * 3.6 * .981)
+  assert settle(law, .2, .3, **opts)[0] == civic_pcm.ACCEL_MODE_LEAD
+  lead = law.lead
+  for _ in range(60):  # Sample at the wire rate.
+    new_lead = settle(law, .05, .35, ticks=10, **opts)[0]
+    assert 0 <= lead - new_lead <= .2 / 3.6 + 1e-9
+    lead = new_lead
+  assert math.isclose(SPEED + lead, opts['transmission_kph'] * 1.041 / 3.6 - 1. / 3.6)
+  assert settle(law, .4, .1, ticks=1, **opts)[0] < civic_pcm.ACCEL_MODE_LEAD
+  assert settle(law, -.2, 0., ticks=700, transmission_kph=float('nan'))[0] >= 0.
 
 
-def test_negative_request_closes_the_gas_and_only_a_material_slowdown_releases():
-  law = PedalLaw()
-  lead, gas, _, release = settle(law, -0.2, 0.0)
-  assert gas == 0.0 and lead < 0.0 and not release and law.shedding
-  assert not law.update(-0.49, 0.0, SPEED, True)[3]
-  assert law.update(-0.5, 0.0, SPEED, True)[3]
+def test_free_cruise_cap_is_not_a_veto_on_following_or_a_planner_slowdown():
+  opts = dict(transmission_kph=SPEED * 3.6 * .981, pcm_set=SPEED + .4)
+  for free, req, sheds in ((True, .05, False), (False, .05, True), (True, -.2, True)):
+    law = fresh(.4)
+    settle(law, req, .4, free_cruise=free, **opts)
+    assert law.shedding == sheds
 
 
-def test_shedding_ends_only_when_acceleration_is_back_under_the_request():
-  law = PedalLaw()
-  settle(law, 0.2, 0.3)
-  assert law.shedding
-  settle(law, 0.2, 0.22)
-  assert law.shedding
-  lead = settle(law, 0.2, 0.19)[0]
-  assert not law.shedding and lead == civic_pcm.ACCEL_MODE_LEAD
-  settle(law, 0.2, 0.24)
-  assert not law.shedding
+def test_zero_crossing_never_starts_gas_or_holds_it_for_a_material_request():
+  law = fresh(.1)
+  assert law.update(-.01, .1, SPEED, True, free_cruise=True)[1] == 0
+  previous = settle(law, .08, .1)[1]
+  after = law.update(-.01, .1, SPEED, True, free_cruise=True, wire_gas=int(previous))[1]
+  assert 0 < after < previous
+  assert settle(law, -.01, .1, ticks=25, free_cruise=True, wire_gas=int(previous))[1] == 0
+  for opts, req in ((dict(braking=True, free_cruise=True), -.01), ({}, -.01), (dict(free_cruise=True), -.10)):
+    settle(law, .08, .1)
+    assert law.update(req, .1, SPEED, True, **opts)[1] == 0
+  assert law.update(-.5, 0., SPEED, True)[1:] == (0., 1., True)
+  assert not law.update(-.49, 0., SPEED, True)[3]
 
 
-def test_integral_is_clamped_and_frozen_while_braking_or_shedding():
-  law = PedalLaw()
-  settle(law, 0.3, 0.2, ticks=20000)
-  assert law.integral == civic_pcm.INTEGRAL_LIMIT
-  settle(law, 0.3, 0.34, ticks=20000)
-  assert law.integral == -civic_pcm.INTEGRAL_LIMIT
-  law = PedalLaw()
-  settle(law, 0.3, 0.2, ticks=400)
-  held = law.integral
-  settle(law, 0.3, 0.2, ticks=400, braking=True)
-  assert law.integral == held
-  settle(law, 0.3, 0.6, ticks=100)
-  assert law.shedding
-  held = law.integral
-  settle(law, 0.3, 0.6, ticks=400)
-  assert law.integral == held
+def test_low_speed_blend_and_gap_reset():
+  law = fresh(0.)
+  assert [law.update(.2, 0., v, True)[2] for v in (6., 8., 10.)] == [0., .5, 1.]
+  law.update(.4, 0., SPEED, True, tick=8)
+  assert law.update(-.01, .4, SPEED, True, free_cruise=True, tick=25)[1] == 0.
+  assert math.isclose(law.accel, .4)
 
 
-def test_previous_law_keeps_low_speed():
-  law = PedalLaw()
-  assert law.update(0.2, 0.0, 6.0, True)[2] == 0.0
-  assert law.update(0.2, 0.0, 8.0, True)[2] == 0.5
-  assert law.update(0.2, 0.0, 10.0, True)[2] == 1.0
-  slow = PedalLaw()
-  settle(slow, 0.3, 0.1, speed=5.0)
-  assert slow.integral == 0.0
-
-
-def test_a_gap_in_the_callers_frame_counter_restarts_the_state():
-  law = PedalLaw()
-  for tick in range(400):
-    law.update(0.3, 0.2, SPEED, True, tick=tick)
-  assert law.integral > 0.0
-  law.update(0.3, 0.2, SPEED, True, tick=400)
-  assert law.integral > 0.0
-  law.update(0.3, 0.5, SPEED, True, tick=900)
-  assert law.accel > 0.45 and law.integral <= 0.0
-
-
-def test_speed_error_term_is_proportional_bounded_and_shapes_propulsion_only():
-  ceiling = accel_ceiling(SPEED)
-  # 0.4 m/s under the planner's speed adds 0.1 m/s2 to the command
-  gas = fresh(0.1).update(0.1, 0.1, SPEED, True, reference=SPEED + 0.4)[1]
-  assert math.isclose(gas, 198 * 0.2 / ceiling, rel_tol=0.02)
-  assert gas > fresh(0.1).update(0.1, 0.1, SPEED, True, reference=SPEED)[1]
-  # bounded
-  gas = fresh(0.0).update(0.0, 0.0, SPEED, True, reference=SPEED + 10.0)[1]
-  assert math.isclose(gas, 198 * civic_pcm.SPEED_ERROR_LIMIT / ceiling, rel_tol=0.02)
-  # over the planner's speed the throttle is shed, but nothing is released or braked by this term
-  law = fresh(0.0)
-  lead, gas, _, release = law.update(0.05, 0.0, SPEED, True, reference=SPEED - 1.0)
-  assert law.shedding and gas == 0.0 and lead < 0.0 and not release
-  # the material-slowdown release looks at the raw request only
-  assert fresh(0.0).update(-0.5, 0.0, SPEED, True, reference=SPEED + 10.0)[3]
-  assert not fresh(0.0).update(-0.3, 0.0, SPEED, True, reference=SPEED - 10.0)[3]
-  # a missing or non-finite reference contributes nothing
-  base = fresh(0.1).update(0.1, 0.1, SPEED, True)[1]
-  assert fresh(0.1).update(0.1, 0.1, SPEED, True, reference=None)[1] == base
-  assert fresh(0.1).update(0.1, 0.1, SPEED, True, reference=float("nan"))[1] == base
+def test_grade_only_counts_threshold_and_full_return():
+  f, mph = civic_pcm.grade_brake_counts, civic_pcm.MPH_TO_MS
+  assert f(20, 0, SPEED + 2 * mph, SPEED) == 0
+  assert f(20, 0, SPEED + 2.25 * mph, SPEED) in (9, 10)
+  assert f(4, 0, SPEED + 2.4 * mph, SPEED) == 0
+  assert f(4, 0, SPEED + 2.6 * mph, SPEED) == 4
+  for cruise in (0., float('nan'), 255 / 3.6):
+    assert f(20, 0, SPEED, cruise) == 20

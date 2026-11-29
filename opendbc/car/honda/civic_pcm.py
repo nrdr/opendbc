@@ -197,8 +197,8 @@ def advance_model(average: float, sensitivity: float, held_wire: int, alpha: flo
           (held_wire - average) + (1.0 - alpha) * sensitivity)
 
 
-# Pedal-like transition (2026-11-28). Unvalidated on the road: the propulsion
-# numbers come from emulator probes of the 37805-5AJ firmware, not from the car.
+# Pedal-like transition (2026-11-28). Gas scaling comes from 37805-5AJ emulator
+# probes; the revised lift-off and downhill allowance are road-unvalidated.
 #
 # The interceptor path is smooth because the brake waits for road load, the pedal
 # reaches zero before any brake, and its controller closes the loop. On route
@@ -219,16 +219,8 @@ ACCEL_CEILING = (0.76, 0.707, 0.630, 0.598, 0.565, 0.511, 0.489)  # m/s2
 PEDAL_LAW_SPEED = (6.0, 10.0)  # m/s
 ACCEL_MODE_LEAD = 10.0 / 3.6  # m/s above speed; holds the PCM in its acceleration mode
 SHED_GAIN = 10.0 / 3.6  # m/s of speed lead per m/s2 of acceleration error
-SHED_LEAD = (-6.0 / 3.6, 1.4 / 3.6)  # m/s; inside the PCM's hold band, never its release threshold
-SHED_ENTER = -0.05  # m/s2 of acceleration error
-INTEGRAL_GAIN = 0.25  # 1/s
-INTEGRAL_LIMIT = 0.15  # m/s2
-# Speed-error term, as in the interceptor's Personal Pedal controller and on the same
-# reference (the planner's present speed, which itself relaxes toward measured speed).
-# Its Econ highway gain, proportional only: the PCM's 1-2 s lag leaves no margin for
-# that controller's integral, and a standing offset from the target is accepted.
-SPEED_ERROR_GAIN = 0.25  # m/s2 per m/s
-SPEED_ERROR_LIMIT = 0.3  # m/s2
+LEAD_RATE = 2.0 / 3.6  # m/s per second: 0.2 km/h per 10 Hz ACC_HUD interval
+MPH_TO_MS = 0.44704
 ACCEL_FILTER_SECONDS = 0.3
 HARD_SLOWDOWN = -0.5  # m/s2; at or below this the throttle is released at once, as before
 
@@ -251,63 +243,73 @@ def accel_ceiling(speed: float) -> float:
   return _interp(speed, ACCEL_CEILING_BP, ACCEL_CEILING)
 
 
-class PedalLaw:
-  """Acceleration command for the PCM with a progressive lift-off.
+def grade_brake_counts(counts: int, previous: int, speed: float, cruise: float) -> int:
+  """Only for confirmed grade-only free cruise. Never increase the ordinary brake command."""
+  if not (PEDAL_LAW_SPEED[1] <= speed < 50.0 and 5.0 < cruise <= 169 / 3.6):
+    return counts
+  excess = (speed - cruise) / MPH_TO_MS - 2.0
+  if excess >= 0.5:
+    return counts  # even a small sustained demand gets full authority
+  scaled = int(counts * max(0., excess / 0.5))
+  return 0 if previous == 0 and scaled < 8 else scaled
 
-  Driving: PCM_SPEED sits a fixed lead above speed, which keeps the PCM in its
-  acceleration mode, and PCM_GAS carries the requested acceleration as a share
-  of the PCM's ceiling. A small clamped integral covers grade and map error.
-  Shedding (a negative request, or acceleration above the request): PCM_GAS
-  falls with the request and a small speed lead proportional to the error
-  lowers the throttle through the PCM's hold mode. The lead stays inside the
-  hold band, so the throttle is not cut. A request at or below HARD_SLOWDOWN
-  releases at once. Braking and every interlock stay in the controller.
-  """
+
+class PedalLaw:
+  """The acceleration table sizes gas authority; it is not a measured acceleration target."""
   def __init__(self):
-    self.accel = 0.0
-    self.integral = 0.0
-    self.shedding = False
     self.tick: int | None = None
+    self.reset()
 
   def reset(self, accel: float = 0.0) -> None:
     self.accel = accel if math.isfinite(accel) else 0.0
-    self.integral = 0.0
     self.shedding = False
+    self.lead = ACCEL_MODE_LEAD
+    self.gas = 0.0
 
   def update(self, request: float, accel: float, speed: float, active: bool, braking: bool = False,
              dt: float = 0.01, gas_max: int = 198, tick: int | None = None,
-             reference: float | None = None) -> tuple[float, float, float, bool]:
+             transmission_kph: float = 0., pcm_set: float = 0., free_cruise: bool = False,
+             wire_gas: int = 0) -> tuple[float, float, float, bool]:
     """Returns (speed lead in m/s, PCM_GAS before the rise limit, blend weight, release).
 
     `tick` is the caller's frame counter. A gap in it (launch, disengagement) means
-    the filter and integral are stale, so they restart from the present state.
-    `reference` is the planner's present speed; the bounded speed-error term shapes
-    propulsion only. The brake and the material-slowdown release use the raw request.
+    do not carry a previous target or gas allowance across it.
     """
     if tick is not None:
       stale = self.tick is not None and tick - self.tick != 1
       self.tick = tick
       if stale:
         self.reset(accel)
-    if not active or not all(math.isfinite(x) for x in (request, accel, speed)):
+    if not active or not all(math.isfinite(x) for x in (request, accel, speed)) or not 0. < dt <= .1:
       self.reset(accel)
       return 0.0, 0.0, 0.0, False
     self.accel += (accel - self.accel) * dt / (ACCEL_FILTER_SECONDS + dt)
     weight = min(max((speed - PEDAL_LAW_SPEED[0]) / (PEDAL_LAW_SPEED[1] - PEDAL_LAW_SPEED[0]), 0.0), 1.0)
     ceiling = accel_ceiling(speed)
-    speed_term = 0.0
-    if reference is not None and math.isfinite(reference):
-      speed_term = min(max(SPEED_ERROR_GAIN * (reference - speed), -SPEED_ERROR_LIMIT), SPEED_ERROR_LIMIT)
-    # Nothing beyond the PCM's reach is commanded or integrated.
-    command = min(request + speed_term, ceiling)
-    error = command - self.accel
-    if command < 0.0 or error < SHED_ENTER:
+    # 0x158 is in km/h. The learned internal factor isn't broadcast: use the upper
+    # end estimated on routes 33/34, not an assumed exact PCM speed. When missing,
+    # do not command a negative lead relative to wheel speed for a comfort lift.
+    raw = transmission_kph / 3.6
+    frame_known = speed > 0. and .93 * speed <= raw <= 1.03 * speed
+    pcm_speed = raw * 1.041 if frame_known else speed
+    near_cap = free_cruise and 5. < pcm_set <= 169 / 3.6 and abs(pcm_speed - pcm_set) <= 1.5 / 3.6
+    error = request - self.accel  # deliberately uncapped, including below 47 mph
+    if request < -.10 or (error < -.15 and not near_cap):
       self.shedding = True
-    elif error >= 0.0:
+    elif request >= 0. and (near_cap or error >= -.05):
       self.shedding = False
-    saturated = command + self.integral >= ceiling and error > 0.0
-    if weight > 0.0 and not (braking or self.shedding or saturated):
-      self.integral = min(max(self.integral + INTEGRAL_GAIN * error * dt, -INTEGRAL_LIMIT), INTEGRAL_LIMIT)
-    gas = 0.0 if command < 0.0 else gas_max * min(max((command + self.integral) / ceiling, 0.0), 1.0)
-    lead = min(max(SHED_GAIN * error, SHED_LEAD[0]), SHED_LEAD[1]) if self.shedding else ACCEL_MODE_LEAD
-    return lead, gas, weight, request <= HARD_SLOWDOWN
+    target = ACCEL_MODE_LEAD
+    if self.shedding:
+      offset = min(max(SHED_GAIN * error, -1.0 / 3.6 if frame_known else 0.), 0.)
+      target = min(ACCEL_MODE_LEAD, pcm_speed - speed + offset)
+    self.lead += min(max(target - self.lead, -LEAD_RATE * dt), LEAD_RATE * dt)
+    # A material planner slowdown must not wait for the comfort ramp.
+    if request <= -.30:
+      self.lead = min(self.lead, target)
+    gas = gas_max * min(max(request / ceiling, 0.), 1.)
+    if free_cruise and -.10 < request <= 0. and weight == 1.:
+      # Taper only a pre-existing small allowance through zero; never create gas
+      # for a negative request, or carry it into following or intentional braking.
+      gas = min(max(0., min(self.gas, wire_gas) - gas_max * dt), gas_max * (.10 + request) / ceiling)
+    self.gas = 0. if braking or request <= HARD_SLOWDOWN else gas
+    return self.lead, self.gas, weight, request <= HARD_SLOWDOWN
