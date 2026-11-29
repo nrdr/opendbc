@@ -13,7 +13,8 @@ from opendbc.car.interfaces import CarStateBase
 from opendbc.car.honda.hud_objects import HudObjectTracker
 from opendbc.car.honda.yaw_rate import get_yaw_rate_calibration
 
-from opendbc.sunnypilot.car.honda.clarity_eps import MSG as EPS_CAL_STATUS_MSG, EpsCalStatus
+from opendbc.sunnypilot.car.honda.meps_cal_status import MSG as EPS_CAL_STATUS_MSG, EpsCalStatus
+from opendbc.sunnypilot.car.honda.meps_linear_angle import MSG as EPS_LINEAR_ANGLE_MSG, LinearAngle
 from opendbc.sunnypilot.car.honda.carstate_ext import CarStateExt
 from opendbc.sunnypilot.car.honda.carstate import HondaCarStateFeatures
 from opendbc.sunnypilot.car.runtime_config import HondaCarConfig
@@ -35,8 +36,10 @@ class CarState(CarStateBase, CarStateExt):
     can_define = CANDefine(DBC[CP.carFingerprint][Bus.pt])
 
     self.nrdr = HondaCarStateFeatures(CP, config)
-    # Clarity mode-switch / angle-loop EPS: 0x6A4 status interlock (no-op on every other car)
-    self.eps_cal_status = EpsCalStatus(CP, CP_SP)
+    # angle-mode EPS (build 0x15): 0x6A4 status interlock and the 0x6A2 rack-linear angle (no-ops outside angle mode)
+    self.eps_cal_status = EpsCalStatus(CP_SP, CP)
+    self.linear_angle = LinearAngle(self.eps_cal_status.angle)
+    self.published_angle_deg = 0.0
     self.keep_pcm_acc = clarity_braking.qualified(CP, CP_SP)
     self.pcm_acc_active = False
 
@@ -194,7 +197,7 @@ class CarState(CarStateBase, CarStateExt):
       ret.steerFaultTemporary = steer_status not in ("NORMAL", "LOW_SPEED_LOCKOUT", "NO_TORQUE_ALERT_2")
 
     self.steer_control_active = bool(cp.vl[self.steer_status_msg]["STEER_CONTROL_ACTIVE"])
-    if self.eps_cal_status.update(cp):           # the EPS is not running the requested calibration / angle loop
+    if self.eps_cal_status.update(cp):           # the EPS is not running the angle loop (0x6A4 interlock)
       ret.steerFaultTemporary = True
 
     if (self.CP.carFingerprint == CAR.ACURA_MDX_4G) and (steer_status == "TJA_LOW_SPEED_LOCKOUT"):
@@ -233,6 +236,12 @@ class CarState(CarStateBase, CarStateExt):
         ret.vEgoCluster = cp.vl["CAR_SPEED"]["ROUGH_CAR_SPEED_2"] * conversion
 
     ret.steeringAngleDeg = cp.vl["STEERING_SENSORS"]["STEER_ANGLE"]
+    # linear-angle EPS (meps_linear_angle.py): openpilot steers in the rack-linear angle; 0x14A stays the display angle
+    self.published_angle_deg = ret.steeringAngleDeg
+    if self.linear_angle.update(cp, self.eps_cal_status.build_id):
+      ret.steerFaultTemporary = True
+    if self.linear_angle.latched:
+      ret.steeringAngleDeg = self.linear_angle.angle_deg
     ret.steeringRateDeg = cp.vl["STEERING_SENSORS"]["STEER_ANGLE_RATE"]
 
     ret.leftBlinker, ret.rightBlinker = self.update_blinker_from_stalk(
@@ -249,7 +258,7 @@ class CarState(CarStateBase, CarStateExt):
     ret.gasPressed = cp.vl["POWERTRAIN_DATA"]["PEDAL_GAS"] > 1e-5
 
     ret.steeringTorque = cp.vl[self.steer_status_msg]["STEER_TORQUE_SENSOR"]
-    ret.steeringPressed = self.nrdr.steering_pressed(ret.steeringTorque, ret.steeringAngleDeg)
+    ret.steeringPressed = self.nrdr.steering_pressed(ret.steeringTorque, self.published_angle_deg)
 
     if self.CP.flags & HondaFlags.BOSCH:
       # The PCM always manages its own cruise control state, but doesn't publish it
@@ -428,9 +437,13 @@ class CarState(CarStateBase, CarStateExt):
     if CP.carFingerprint == CAR.ACURA_RLX_HYBRID:
       # the bridged stock camera LKAS_HUD must stay alive on the powertrain bus
       pt_messages.append(("LKAS_HUD", 10))
-    if EpsCalStatus(CP, CP_SP).enabled:
-      # 0x6A4 exists only on the mode-switch / angle-loop EPS builds; NaN frequency so its absence never costs canValid
+    eps_status = EpsCalStatus(CP_SP, CP)
+    if eps_status.enabled:
+      # 0x6A4 / 0x6A2 exist only on the mode-switch / angle EPS builds; NaN frequency so their absence never costs canValid (the
+      # interlock faults on its own, and panda's RX check on 0x6A2 blocks steering)
       pt_messages.append((EPS_CAL_STATUS_MSG, float('nan')))
+    if eps_status.angle:
+      pt_messages.append((EPS_LINEAR_ANGLE_MSG, float('nan')))
     cam_messages = []
     if self.CP.flags & HondaFlags.BOSCH_CANFD:
       # Radar-alive and relay-open detection for the deferred radar disable (see carcontroller).
