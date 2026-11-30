@@ -16,7 +16,7 @@ from opendbc.car.honda.values import HondaFlags, HondaSafetyFlags
 from opendbc.car.hyundai.values import HyundaiFlags
 from opendbc.car.subaru.values import SubaruFlags
 from opendbc.car.toyota.values import ToyotaSafetyFlags
-from opendbc.sunnypilot.car.honda.clarity_eps import apply_angle_mode as apply_clarity_angle_mode
+from opendbc.sunnypilot.car.honda.meps_angle_mode import apply_angle_mode as apply_meps_angle_mode
 from opendbc.sunnypilot.car.honda.interface_ext import is_rdx_tjb_a220_ptm
 from opendbc.sunnypilot.car.honda.values_ext import HondaFlagsSP, HondaSafetyFlagsSP
 from opendbc.sunnypilot.car.hyundai.enable_radar_tracks import enable_radar_tracks as hyundai_enable_radar_tracks
@@ -171,8 +171,8 @@ def _initialize_stop_and_go(CP: structs.CarParams, CP_SP: structs.CarParamsSP, c
 
 def _initialize_honda(CP: structs.CarParams, CP_SP: structs.CarParamsSP, config: HondaCarConfig) -> None:
   if CP.brand == 'honda':
-    # Clarity angle mode (startup setting; clarity_eps.py): needs the modified EPS, sets steerControlType angle
-    apply_clarity_angle_mode(CP, CP_SP, config.clarity_angle_mode)
+    # angle mode (startup setting; meps_angle_mode.py): needs an angle EPS image, sets steerControlType angle
+    apply_meps_angle_mode(CP, CP_SP, config.meps_angle_mode)
     CP.flags &= ~HondaFlags.PERSONAL_PEDAL.value
     if (config.personal_pedal and CP.flags & HondaFlags.NIDEC and CP_SP.enableGasInterceptor
         and CP.openpilotLongitudinalControl and not config.enforce_stock_longitudinal):

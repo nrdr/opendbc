@@ -142,7 +142,9 @@ def create_acc_commands(packer, CAN, enabled, active, accel, gas, stopping_count
   return commands
 
 
-def create_steering_control(packer, CAN, apply_torque, lkas_active, tja_control, eps_mode=0, angle_payload=0):
+def create_steering_control(packer, CAN, apply_torque, lkas_active, tja_control, v3_byte2=None, eps_mode=0):
+  if v3_byte2 is not None:
+    return _create_steering_control_v3(packer, CAN, apply_torque, v3_byte2)
   values = {
     "STEER_TORQUE": apply_torque if lkas_active else 0,
     "STEER_TORQUE_REQUEST": lkas_active,
@@ -150,13 +152,26 @@ def create_steering_control(packer, CAN, apply_torque, lkas_active, tja_control,
 
   if tja_control:
     values["STEER_DOWN_TO_ZERO"] = lkas_active
-  # Clarity mode-switch / angle-loop EPS builds (sunnypilot/car/honda/clarity_eps.py): byte 3 = calibration mode request
-  # (bits 3:1) + control type (bit 0); byte 2 bit 5 marks an angle payload in bytes 0-1. Stock firmware never reads them.
+  # the Clarity's torque PTM path: byte 3 = the calibration mode request of the mode-switch build (stock firmware never reads it)
   if eps_mode:
     values["SET_ME_X00_2"] = eps_mode
-  if angle_payload and lkas_active:
-    values["SET_ME_X00"] = angle_payload
 
+  return packer.make_can_msg("STEERING_CONTROL", CAN.lkas, values)
+
+
+def _create_steering_control_v3(packer, CAN, target, b2):
+  """Modified-EPS protocol v3 (sunnypilot/car/honda/meps_protocol.py): byte 2 carries the angle marker (bits 3:2 = 3, request
+  0) as DRIVE (0x4C), or STANDBY (0x0D); bytes 0-1 the angle target (0 for STANDBY); byte 3 and the request bit stay 0. On
+  any EPS firmware without the v3 front end the request bit 0 means no steering."""
+  values = {"STEER_TORQUE": target, "STEER_TORQUE_REQUEST": 0}
+  sigs = packer.dbc.name_to_msg["STEERING_CONTROL"].sigs
+  if "SET_ME_X00" in sigs:                     # Nidec: byte 2 bits 6:0 in one signal
+    values["SET_ME_X00"] = b2 & 0x7F
+  else:                                        # Bosch: bits 3:2, 6, 1 and 0 have their own signals
+    values["STEER_CONTROL_ARM"] = (b2 >> 2) & 0x3
+    values["STEER_CONTROL_ARM_B6"] = (b2 >> 6) & 0x1
+    values["DRIVER_OVERRIDE"] = (b2 >> 1) & 0x1
+    values["ANGLE_STANDBY"] = b2 & 0x1
   return packer.make_can_msg("STEERING_CONTROL", CAN.lkas, values)
 
 

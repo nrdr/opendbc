@@ -21,7 +21,10 @@ from opendbc.car.honda.nidec_ecu_matched import EcuMatchedPCM
 from opendbc.car.honda.nidec_long_helpers import nidec_speed_lead_mps
 from opendbc.car.honda import mvl_longitudinal
 
-from opendbc.sunnypilot.car.honda import clarity_eps
+from opendbc.sunnypilot.car.honda import meps_protocol
+from opendbc.sunnypilot.car.honda.meps_angle_mode import ENGAGE_FADE_S, AngleModeSender, angle_mode
+from opendbc.sunnypilot.car.honda.meps_angle_profiles import angle_profile
+from opendbc.sunnypilot.car.honda.meps_cal_status import TORQUE_PTM_BYTE3, torque_ptm_clarity
 from opendbc.sunnypilot.car.honda.mads import MadsCarController
 from opendbc.sunnypilot.car.honda.gas_interceptor import GasInterceptorCarController
 from opendbc.sunnypilot.car.honda.icbm import IntelligentCruiseButtonManagementInterface
@@ -240,12 +243,12 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     self.lkas_state_change_frames = 0
     self.tja_control = bool(CP.flags & HondaFlags.BOSCH_TJA_CONTROL)
     self.nrdr = HondaControllerFeatures(CP, CP_SP, config)
-    # Clarity mode-switch / angle-loop EPS (sunnypilot/car/honda/clarity_eps.py): byte 3 mode request, angle sender
-    self.eps_mode = clarity_eps.requested_eps_mode(CP, CP_SP) << 1        # 0x02 on a modified-EPS Clarity, else 0
-    self.angle_sender = clarity_eps.AngleModeSender() if clarity_eps.angle_mode(CP_SP) else None
-    self.angle_authority = clarity_eps.AuthorityRamp()
-    if self.angle_sender is not None:
-      self.eps_mode = clarity_eps.BYTE3_ANGLE
+    # angle-mode EPS (protocol v3, build 0x15, sunnypilot/car/honda/meps_protocol.py): the sender, with a profile car's limits
+    # from panda's row for it (meps_angle_profiles.py)
+    self.angle_sender = AngleModeSender(angle_profile(CP)) if angle_mode(CP_SP) else None
+    self.apply_angle_raw = 0
+    # the Clarity's torque PTM path is unchanged: byte 3 requests mode 1 (CleanPTM) from a mode-switch build
+    self.eps_mode = TORQUE_PTM_BYTE3 if torque_ptm_clarity(CP, CP_SP) else 0
     self.mvl_longitudinal = self.nrdr.mvl_longitudinal
     self.nidec_pcm = uses_nidec_pcm(CP, CP_SP)
     self.mvl_pcm_deadzone = mvl_longitudinal.pcm_deadzone_config(CP, CP_SP, self.mvl_longitudinal, config.mvl_pcm_deadzone)
@@ -789,28 +792,24 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
         can_sends.append((addr, dat, self.CAN.camera))
 
     # Send steering command.
-    angle_payload = 0
+    v3_byte2 = None
     if self.angle_sender is not None:
-      # Angle mode replaces the torque: bytes 0-1 carry the target only while 0x6A4 reports the requested angle mode on
-      # an angle build. Builds 0x04/0x05: no request during a driver press, whatever the override settings (a request
-      # held through a press makes the stiff angle loop fight the driver). Authority builds (0x09, 0x0A, 0x0B): the request
-      # stays up, authority drops to 0 at once (clarity_eps.AuthorityRamp) and the target stays on the plan (the sender keeps
-      # running its trajectory to actuators.steeringAngleDeg). Profile changes only while lateral is off (EPS switches at idle).
-      if not CC.latActive:
-        CS.eps_cal_status.set_angle_profile(live.clarity_angle_cap3)
-      hold = CS.eps_cal_status.authority_ready
-      cut = self.angle_authority.update(hold and CC.latActive, CS.out.steeringPressed, live.override_fade_up_s)
-      raw, lkas_active, angle_payload = self.angle_sender.update(
-        CC.latActive and (hold or not CS.out.steeringPressed), actuators.steeringAngleDeg, CS.out.steeringAngleDeg,
-        CS.out.vEgo, CS.eps_cal_status.angle_ready, CS.out.steeringRateDeg, live.override_fade_up_s,
-        clarity_eps.AMAX_CAP3_SCALE if CS.eps_cal_status.cap3_active else 1.0, live.angle_rate_limit_deg_s)
-      # byte 3 for the protocol the EPS reported: v1 0x07 mode 3 / 0x09 mode 4 with CUT in bits 7:4 (0 = full); v2 (0x6A4
-      # layout 4, build 0x0B) MODE 1 with AUTH = 15 - CUT (15 = full). CUT only with the request (else full authority).
-      self.eps_mode = CS.eps_cal_status.byte3(cut if (hold and lkas_active) else 0)
-      CS.eps_cal_status.note_angle_request(lkas_active)
-      apply_torque = raw
+      # protocol v3 (build 0x15): angle frames carry the marker in byte 2 (0x4C DRIVE: bits 3:2 = 3, request 0, bit 6); byte 3
+      # stays 0; STANDBY (0x0D, target 0) while not steering. Build 0x15 owns the whole override law (authority law and
+      # backstop inside the EPS): a driver press changes nothing here, the frames stay DRIVE with the plan as the target and
+      # the EPS lets go of the wheel by itself, so there is never a YIELD frame. Targets go out only while 0x6A4 reports the
+      # v3 build ready and the 0x6A2 linear angle is fresh (panda's measured angle); any other firmware ignores these frames
+      # (request 0) and meps_cal_status faults it, so nothing steers.
+      angle_ready = CS.eps_cal_status.angle_ready and CS.linear_angle.steer_ok
+      self.apply_angle_raw, sent = self.angle_sender.update(
+        CC.latActive, actuators.steeringAngleDeg, CS.out.steeringAngleDeg, CS.out.vEgo, angle_ready,
+        CS.out.steeringRateDeg, ENGAGE_FADE_S, rate_limit_deg_s=live.angle_rate_limit_deg_s)
+      v3_byte2 = meps_protocol.V3_DRIVE if sent else meps_protocol.V3_STANDBY
+      apply_torque = self.apply_angle_raw if sent else 0
+      lkas_active = sent
+      CS.eps_cal_status.note_angle_request(sent)
     can_sends.append(hondacan.create_steering_control(self.packer, self.CAN, apply_torque, lkas_active, self.tja_control,
-                                                      eps_mode=self.eps_mode, angle_payload=angle_payload))
+                                                      v3_byte2=v3_byte2, eps_mode=self.eps_mode))
 
     if self.mvl_longitudinal and not self.civic_pcm:
       pcm_speed, pcm_accel = mvl_longitudinal.commands(

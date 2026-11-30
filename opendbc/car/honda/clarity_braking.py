@@ -12,7 +12,7 @@ def qualified(CP, CP_SP) -> bool:
           and not CP.dashcamOnly and len(CP.safetyConfigs) == 1
           and CP.safetyConfigs[0].safetyModel == structs.CarParams.SafetyModel.hondaNidec and CP.safetyConfigs[0].safetyParam == 0
           # the Clarity angle-mode bit is independent of the pedal calibration (panda masks it the same way)
-          and (CP_SP.safetyParam & ~HondaSafetyFlagsSP.CLARITY_ANGLE) == (HondaSafetyFlagsSP.NIDEC_HYBRID | HondaSafetyFlagsSP.GAS_INTERCEPTOR |
+          and (CP_SP.safetyParam & ~HondaSafetyFlagsSP.MEPS_ANGLE) == (HondaSafetyFlagsSP.NIDEC_HYBRID | HondaSafetyFlagsSP.GAS_INTERCEPTOR |
                                                                           HondaSafetyFlagsSP.CLARITY_INTERCEPTOR_BRAKE)
           and bool(CP.flags & HondaFlags.NIDEC) and bool(CP.flags & HondaFlags.HYBRID)
           and not (CP.flags & HondaFlags.BOSCH) and CP_SP.enableGasInterceptor

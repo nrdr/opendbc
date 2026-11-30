@@ -171,3 +171,35 @@ FW_VERSIONS_EXT = {
     ],
   },
 }
+
+
+# Angle PTM images (EPS build 0x15, protocol v3, sunnypilot/car/honda/meps_protocol.py): '+' in both separator slots. They run
+# angle mode, or with Angle Mode off the stock torque mode with the stock tune. rwd-xray lab/RELEASE_0x15_20261129 records each
+# image's bin/rwd sha256.
+ANGLE_EPS_FW = {
+  CAR.HONDA_CLARITY: (b'39990+TRW+A020\x00\x00',),
+  # the SH-2A family
+  CAR.HONDA_CIVIC: (b'39990+TBA+A030\x00\x00', b'39990+TEG+A010\x00\x00'),
+  CAR.HONDA_CIVIC_BOSCH: (b'39990+TGG+A120\x00\x00', b'39990+TBA+C020\x00\x00', b'39990+TBA+C120\x00\x00'),
+  CAR.HONDA_CRV_5G: (b'39990+TLA+A040\x00\x00', b'39990+TLA+A220\x00\x00'),
+  CAR.HONDA_INSIGHT: (b'39990+TXM+A040\x00\x00',),
+  CAR.ACURA_RDX_3G: (b'39990+TJB+A220\x00\x00',),
+  # ACURA_RDX_3G_MMR identifies from its camera/radar, not its EPS (a new required EPS record would break stock cars); its
+  # 39990+TJB+A220 image is recognized by flag (meps_angle_mode.is_angle_ptm_id) and has an angle row (meps_angle_profiles.py)
+  # the THR / T5R family
+  CAR.HONDA_ODYSSEY: (b'39990+THR+A020\x00\x00',),
+  CAR.HONDA_FIT: (b'39990+T5R+C030\x00\x00',),
+  # the V850 family (+TG7+A060 is the same build on the stock A060 app)
+  CAR.HONDA_RIDGELINE: (b'39990+T6Z+A110\x00\x00',),
+  CAR.HONDA_PILOT: (b'39990+TG7+A070\x00\x00', b'39990+TG7+A060\x00\x00'),
+}
+
+
+def angle_eps_images(car) -> tuple[bytes, ...]:
+  """The angle PTM images a car runs. The RDX MMR runs the RDX's (it identifies from its camera/radar, so it has no FW record)."""
+  return ANGLE_EPS_FW.get(CAR.ACURA_RDX_3G if car == CAR.ACURA_RDX_3G_MMR else car, ())
+
+
+for _car, _fws in ANGLE_EPS_FW.items():
+  _eps = FW_VERSIONS_EXT.setdefault(_car, {}).setdefault((Ecu.eps, 0x18da30f1, None), [])
+  _eps.extend(fw for fw in _fws if fw not in _eps)
