@@ -33,6 +33,10 @@ class CarState(CarStateBase, CarStateExt):
       raise ValueError("Honda state requires a host-provided HondaCarConfig")
     CarStateBase.__init__(self, CP, CP_SP)
     CarStateExt.__init__(self, CP, CP_SP)
+    # for premature standstill workaround (set each frame by CarController)
+    self.long_active = False
+    self.plan_accel = 0.0
+    self.v_ego_prev = 0.0
     can_define = CANDefine(DBC[CP.carFingerprint][Bus.pt])
 
     self.nrdr = HondaCarStateFeatures(CP, config)
@@ -165,8 +169,16 @@ class CarState(CarStateBase, CarStateExt):
     v_wheel = sum([cp.vl["WHEEL_SPEEDS"][f"WHEEL_SPEED_{s}"] for s in ("FL", "FR", "RL", "RR")]) / 4.0 * CV.KPH_TO_MS
     v_weight = float(np.interp(v_wheel, v_weight_bp, v_weight_v))
     ret.vEgoRaw = (1. - v_weight) * self.lowspeed_source * CV.KPH_TO_MS * self.CP.wheelSpeedFactor + v_weight * v_wheel
-    ret.vEgo, ret.aEgo = self.update_speed_kf(ret.vEgoRaw)
-    ret.standstill = self.lowspeed_source < 1e-5
+
+    # workaround Honda snap to zero-speed, by presuming it follows plan accel
+    # (mvl-boston/opendbc b74dc067bf)
+    if ret.vEgoRaw < 1e-5 and self.plan_accel < 1e-3 and self.long_active:
+      self.v_ego_prev = max(self.v_ego_prev + self.plan_accel * DT_CTRL, 0.0)
+    else:
+      self.v_ego_prev = ret.vEgoRaw
+
+    ret.vEgo, ret.aEgo = self.update_speed_kf(self.v_ego_prev)
+    ret.standstill = self.v_ego_prev < 1e-5
     if self.yaw_rate is not None:
       # Honda VSA reports clockwise-positive deg/s; CarState uses left-positive rad/s.
       ret.yawRate = -self.yaw_rate.update(cp.vl["KINEMATICS"]["YAW_RATE"], ret.standstill) * CV.DEG_TO_RAD
