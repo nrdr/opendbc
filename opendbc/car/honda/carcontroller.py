@@ -1296,7 +1296,11 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
           can_sends.append(hondacan.create_bosch_supplemental_1(self.packer, self.CAN))
         # If using stock ACC, spam cancel command to kill gas when OP disengages.
         if pcm_cancel_cmd:
-          can_sends.append(hondacan.spam_buttons_command(self.packer, self.CAN, CruiseButtons.CANCEL, 0, CS.scm_ambient_light, self.CP))
+          if self.CP.flags & HondaFlags.BOSCH_RADARLESS:
+            can_sends.append(hondacan.spam_buttons_command(self.packer, self.CAN, CruiseButtons.CANCEL, 0, CS.scm_ambient_light, self.CP))
+          elif hondacan.scm_buttons_slot_open(CS.scm_buttons_new, CS.scm_buttons_nanos, now_nanos):
+            can_sends.append(hondacan.spam_buttons_command(self.packer, self.CAN, CruiseButtons.CANCEL, 0, CS.scm_ambient_light, self.CP,
+                                                           counter=(CS.scm_buttons_counter + 1) % 4))
         elif CC.cruiseControl.resume:
           can_sends.append(hondacan.spam_buttons_command(self.packer, self.CAN, CruiseButtons.RES_ACCEL, 0, CS.scm_ambient_light, self.CP))
 

@@ -302,13 +302,25 @@ def create_legacy_brake_command(packer, bus):
   return packer.make_can_msg("LEGACY_BRAKE_COMMAND", bus, {})
 
 
-def spam_buttons_command(packer, CAN, cruise_button, cruise_setting, ambient_light, CP, bus=None):
+# The SCM sends SCM_BUTTONS on the PT bus every 40 ms. CAN cannot arbitrate between two senders of one ID, so a
+# frame of ours that starts together with the SCM's is a bit error for both, and enough of those is bus-off.
+# Send at most once per SCM frame, and only while it is recent enough for ours to finish before the next one.
+SCM_BUTTONS_SLOT_NANOS = 15_000_000
+
+
+def scm_buttons_slot_open(scm_buttons_new, scm_buttons_nanos, now_nanos):
+  return scm_buttons_new and now_nanos - scm_buttons_nanos <= SCM_BUTTONS_SLOT_NANOS
+
+
+def spam_buttons_command(packer, CAN, cruise_button, cruise_setting, ambient_light, CP, bus=None, counter=None):
   values = {
     'CRUISE_BUTTONS': cruise_button,
     'CRUISE_SETTING': cruise_setting,
     # the camera consumes this byte too (adaptive high beam); echo the SCM's live value
     'AMBIENT_LIGHT_MAYBE': ambient_light,
   }
+  if counter is not None:
+    values['COUNTER'] = counter
   if bus is None:
     # send buttons to camera on radarless (camera does ACC) cars
     bus = CAN.camera if CP.flags & HondaFlags.BOSCH_RADARLESS else CAN.pt
