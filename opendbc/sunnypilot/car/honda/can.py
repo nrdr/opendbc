@@ -85,6 +85,12 @@ def update_acc_hud_values(values, CP, enabled, pcm_speed, pcm_accel, hud_control
     target_mph = round(hud_v_cruise * CV.KPH_TO_MPH)
     if round(int(hud_v_cruise + 0.5) / 1.61) != target_mph:
       cruise_speed = round(target_mph * 1.61)
+  elif (speed_design == ALT_SPEED_STOCK and options.get("openpilot_kph_hud", False)
+        and values["IMPERIAL_UNIT"] and 0 < hud_v_cruise < 250):
+    # Legacy imperial clusters: keep the existing display calibration out of the planner.
+    target_mph = round(hud_v_cruise * CV.KPH_TO_MPH)
+    if round(int(hud_v_cruise + 0.5) * 0.6233 + 0.0995) != target_mph:
+      cruise_speed = round((target_mph - 0.0995) / 0.6233)
 
   if distance_design == ALT_DISTANCE_RADAR:
     hud_distance = _lead_distance(hud_control.leadVisible, hud_control.leadDistance)

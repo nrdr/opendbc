@@ -5,6 +5,7 @@ from dataclasses import replace
 import numpy as np
 
 from opendbc.car import DT_CTRL, rate_limit, structs
+from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.honda.values import HONDA_BOSCH, HondaFlags
 from opendbc.sunnypilot.car.honda.values_ext import HondaFlagsSP
 from opendbc.sunnypilot.car.honda.longitudinal import LongGasLearner
@@ -208,6 +209,7 @@ class HondaControllerFeatures:
     sub_mode_active, system_flash_active, blink_on = self.hud_sub_mode_state(live)
     return {
       "speed_design": live.alt_dashboard_speed,
+      "openpilot_kph_hud": not self.CP.pcmCruise and speed_factor == CV.KPH_TO_MS,
       "distance_design": live.alt_dashboard_distance,
       "sub_mode_active": sub_mode_active,
       "blink_on": blink_on,

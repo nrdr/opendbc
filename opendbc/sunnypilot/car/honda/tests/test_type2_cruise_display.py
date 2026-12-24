@@ -4,6 +4,7 @@ import pytest
 
 from opendbc.can import CANPacker
 from opendbc.car import Bus
+from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.honda import hondacan
 from opendbc.car.honda.values import CAR, DBC
 from opendbc.sunnypilot.car.honda import can
@@ -36,6 +37,24 @@ def test_every_tenth_kph_through_the_supported_range():
     kph = tenth / 10
     raw = hud_values(CAR.HONDA_PILOT, kph)["CRUISE_SPEED"]
     assert round(int(raw + 0.5) / 1.61) == round(kph * 0.621371)
+
+
+@pytest.mark.parametrize("platform", [CAR.HONDA_CLARITY, CAR.HONDA_CIVIC, *can.TYPE_2_KPH_HUD])
+def test_whole_mph_keeps_cluster_specific_encoding_only_in_hud(platform):
+  for mph in range(1, 106):
+    kph = mph * CV.MPH_TO_KPH
+    values = hud_values(platform, kph, options={"openpilot_kph_hud": True})
+    wire = int(values["CRUISE_SPEED"] + 0.5)
+    assert round(wire / 1.61 if platform in can.TYPE_2_KPH_HUD else wire * .6233 + .0995) == mph
+    assert values["PCM_GAS"] == 17 if platform not in can.HONDA_BOSCH else "PCM_GAS" not in values
+    assert hud_values(platform, kph, imperial=False, options={"openpilot_kph_hud": True})["CRUISE_SPEED"] == kph
+
+
+def test_legacy_encoding_leaves_stock_direct_mph_and_special_codes_alone():
+  for raw in (0, 250, 251, 252, 253, 254, 255):
+    assert hud_values(CAR.HONDA_CLARITY, raw, options={"openpilot_kph_hud": True})["CRUISE_SPEED"] == raw
+  assert hud_values(CAR.HONDA_CLARITY, 75 * CV.MPH_TO_KPH)["CRUISE_SPEED"] == 75 * CV.MPH_TO_KPH
+  assert hud_values(CAR.HONDA_ACCORD_11G, 75, options={"openpilot_kph_hud": False})["CRUISE_SPEED"] == 75
 
 
 @pytest.mark.parametrize("platform,raw,imperial", [
