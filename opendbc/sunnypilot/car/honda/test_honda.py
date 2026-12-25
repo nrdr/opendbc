@@ -72,7 +72,7 @@ class TestHondaGasInterceptor(unittest.TestCase):
     ):
       with self.subTest(car=car_name, pedal=pedal, hybrid=hybrid, stock=stock, passive=passive, dashcam=dashcam):
         config = make_test_car_config()
-        config = replace(config, honda=replace(config.honda, enforce_stock_longitudinal=stock, clarity_interceptor_brake_bench=True))
+        config = replace(config, honda=replace(config.honda, enforce_stock_longitudinal=stock))
         fingerprint = gen_empty_fingerprint()
         if pedal:
           fingerprint[0][0x201] = pedal
@@ -91,10 +91,10 @@ class TestHondaGasInterceptor(unittest.TestCase):
   def test_clarity_brake_requires_active_nidec_configuration(self):
     ci = interfaces[CAR.HONDA_CLARITY]
     config = make_test_car_config()
-    bench = replace(config, honda=replace(config.honda, clarity_interceptor_brake_bench=True))
+    off = replace(config, honda=replace(config.honda, clarity_interceptor_brake=False))
     fp = gen_empty_fingerprint()
     fp[0][0x184], fp[0][0x201] = 8, 6
-    for host in (None, config):
+    for host in (None, off):
       cp = ci.get_params(CAR.HONDA_CLARITY, fp, [], False, False, False)
       sp = ci.get_params_sp(cp, CAR.HONDA_CLARITY, fp, [], False, False, False)
       setup_interfaces(ci, cp, sp, host)
@@ -114,7 +114,7 @@ class TestHondaGasInterceptor(unittest.TestCase):
         cp.openpilotLongitudinalControl = op_long
         cp.safetyConfigs[0].safetyModel, cp.safetyConfigs[0].safetyParam = model, param
         sp = ci.get_params_sp(cp, CAR.HONDA_CLARITY, fp, [], False, False, docs)
-        setup_interfaces(ci, cp, sp, bench)
+        setup_interfaces(ci, cp, sp, config)
         self.assertFalse(sp.safetyParam & HondaSafetyFlagsSP.CLARITY_INTERCEPTOR_BRAKE)
 
   @parameterized("car_name", [*HONDA_GAS_INTERCEPTOR_THRESHOLD_512, CAR.HONDA_CLARITY])

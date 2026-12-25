@@ -1,5 +1,4 @@
 """Clarity SP flags must remain plain integers at the host serialization boundary."""
-from dataclasses import replace
 from itertools import product
 import unittest
 
@@ -36,14 +35,16 @@ class TestClarityFlags(unittest.TestCase):
         setup_interfaces(CarInterface, cp, sp, config)
         self.assertIs(type(sp.flags), int)
         self.assertEqual(sp.flags, expected_flags | (HondaFlagsSP.STOCK_LONGITUDINAL.value if stock_long else 0))
-        self.assertEqual(sp.safetyParam, expected_safety | (HondaSafetyFlagsSP.STOCK_LONGITUDINAL if stock_long else 0))
-        self.assertFalse(sp.safetyParam & HondaSafetyFlagsSP.CLARITY_INTERCEPTOR_BRAKE)
+        if stock_long:
+          expected_safety |= HondaSafetyFlagsSP.STOCK_LONGITUDINAL
+        elif hybrid and pedal_size == 6:
+          expected_safety |= HondaSafetyFlagsSP.CLARITY_INTERCEPTOR_BRAKE
+        self.assertEqual(sp.safetyParam, expected_safety)
 
-  def test_explicit_bench_safety_admission_does_not_change_flag_type_or_bits(self):
+  def test_brake_safety_admission_does_not_change_flag_type_or_bits(self):
     fingerprint = gen_empty_fingerprint()
     fingerprint[0].update({0x184: 8, 0x201: 6})
     config = make_test_car_config()
-    config = replace(config, honda=replace(config.honda, clarity_interceptor_brake_bench=True))
     cp = CarInterface.get_params(CAR.HONDA_CLARITY, fingerprint, [], False, False, False, interface_config=config)
     sp = CarInterface.get_params_sp(cp, CAR.HONDA_CLARITY, fingerprint, [], False, False, False)
     setup_interfaces(CarInterface, cp, sp, config)

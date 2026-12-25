@@ -63,7 +63,7 @@ class HondaCarConfig:
   provider: HondaConfigProvider
   nidec_pcm_mode: int = 0  # Startup only: upstream / ECU-matched / Civic experiment.
   nidec_wind_brake: bool = True
-  clarity_interceptor_brake_bench: bool = False
+  clarity_interceptor_brake: bool = True  # Startup only: a Clarity with a pedal uses its measured brake map, keeps the PCM in ACC and holds at a stop.
   civic_pcm_wind_credit_bench: bool = False  # Off-device test injection only; not a driver setting.
   rdx_tjb_a220_transport_bench: bool = False
   mvl_longitudinal: bool = False  # HondaLiveLearningGas at startup; restart to change.

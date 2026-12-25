@@ -685,7 +685,8 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     if clarity_pedal:
       if not clarity_long:
         gas, brake = 0.0, 0.0
-      brake = self.clarity_hold.update(brake, CS.out.standstill, clarity_long and actuators.longControlState == LongCtrlState.stopping)
+      brake = self.clarity_hold.update(brake, CS.out.standstill, clarity_long and actuators.longControlState == LongCtrlState.stopping,
+                                       CS.out.vEgo)
     pre_limit_brake, self.braking, self.brake_steady = actuator_hysteresis(brake, self.braking, self.brake_steady)
 
     # *** rate limit after the enable check ***

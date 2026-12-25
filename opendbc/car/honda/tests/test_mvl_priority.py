@@ -147,7 +147,7 @@ def build(car=CAR.HONDA_CIVIC, interceptor=False, *, mvl=True, hostile=False, st
   config = replace(config, honda=replace(
     config.honda, mvl_longitudinal=mvl, nidec_pcm_mode=(2 if hostile else 0) if pcm_mode is None else pcm_mode,
     nidec_wind_brake=not hostile, civic_pcm_wind_credit_bench=hostile,
-    clarity_interceptor_brake_bench=clarity_bench, mvl_pcm_deadzone=deadzone,
+    clarity_interceptor_brake=clarity_bench, mvl_pcm_deadzone=deadzone,
   ))
   provider = config.honda.provider
   provider.live_tuning = replace(provider.live_tuning, live_learning_gas=not hostile,
@@ -408,7 +408,7 @@ def test_qualified_clarity_hardware_hold_and_override_protections():
   cc = command(0)
   cc.actuators.accel = 0.
   cc.actuators.longControlState = "stopping"
-  for tick in range(60):
+  for tick in range(160):
     ci.CC.update(cc.as_reader(), structs.CarControlSP(), ci.CS, tick * 10_000_000)
   assert ci.CC.clarity_hold.latched
   assert ci.CC.apply_brake_last == 97

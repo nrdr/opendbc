@@ -6,6 +6,7 @@ import pytest
 from opendbc.can import CANPacker, CANParser
 from opendbc.car import Bus, gen_empty_fingerprint, structs
 from opendbc.car.common.conversions import Conversions as CV
+from opendbc.car.honda.clarity_braking import STANDSTILL_HOLD_RAMP_S
 from opendbc.car.honda.interface import CarInterface
 from opendbc.car.honda.values import CAR, DBC, HondaFlags, HondaSafetyFlags
 from opendbc.sunnypilot.car.honda.values_ext import HondaSafetyFlagsSP as SafetySP
@@ -25,7 +26,6 @@ class Rig:
   def __init__(self, car=CAR.HONDA_CLARITY, *, interceptor=True, hybrid=True, stock=False, full_authority=True,
                dashboard_speed=0, alter_params=None, wind_brake=True):
     config = make_test_car_config(honda_stock_longitudinal=stock)
-    config = replace(config, honda=replace(config.honda, clarity_interceptor_brake_bench=True))
     provider = config.honda.provider
     provider.live_tuning = replace(provider.live_tuning, live_learning_gas=False, full_brake_authority=full_authority,
                                    alt_dashboard_speed=dashboard_speed, pedal_wind_brake=wind_brake)
@@ -145,7 +145,7 @@ def test_enabled_but_long_inactive_releases_pcm_and_interceptor(wind_brake):
 @pytest.mark.parametrize('wind_brake', [False, True])
 def test_override_relinquishes_latched_brake_and_cancels_live_pcm(override, camera_brake, wind_brake):
   rig = Rig(wind_brake=wind_brake)
-  holding = rig.apply(speed=0., state='stopping', camera_brake=0, ticks=100)
+  holding = rig.apply(speed=0., state='stopping', camera_brake=0, ticks=160)
   assert field(holding, BRAKE, 'COMPUTER_BRAKE_HYBRID')[-1] == HOLD_COUNTS
   released = rig.apply(1.5, speed=0., state='stopping', enabled=override != 'disabled-stale-long', camera_brake=camera_brake,
                        long_active=override != 'long-inactive', cancel=override == 'cancel', driver=override, ticks=2)
@@ -169,7 +169,7 @@ def assert_aeb_propulsion_inhibited(packets):
 
 def test_camera_aeb_preserves_preexisting_hold_across_loss_of_standstill():
   rig = Rig()
-  holding = rig.apply(speed=0., state='stopping', camera_brake=0, ticks=100)
+  holding = rig.apply(speed=0., state='stopping', camera_brake=0, ticks=160)
   assert field(holding, BRAKE, 'COMPUTER_BRAKE_HYBRID')[-1] == HOLD_COUNTS
   # No standstill bit available to re-latch, and accel requests propulsion.
   # Even a camera request stronger than hold does not change the host command.
@@ -224,7 +224,7 @@ def test_stopped_lead_dashboard_does_not_request_factory_hold_on_qualified_clari
   # Same real lead-speed HUD design on both cars: 252 is an intentional
   # positive control on the legacy path. Only qualified Clarity sanitizes it.
   rig = Rig(interceptor=interceptor, dashboard_speed=1)
-  packets = rig.apply(speed=0., state='stopping', stopped=True, lead_speed=0., ticks=100)
+  packets = rig.apply(speed=0., state='stopping', stopped=True, lead_speed=0., ticks=160)
   assert set(field(packets, HUD, 'HUD_LEAD')) == {2}
   assert set(field(packets, HUD, 'CRUISE_SPEED')) == {expected}
   if interceptor:
@@ -274,6 +274,38 @@ def test_hold_latches_only_after_standstill_and_releases_on_pid():
   released = rig.apply(1.5, speed=.3, state='pid', ticks=100)
   assert field(released, BRAKE, 'COMPUTER_BRAKE_HYBRID')[-1] == 0
   assert field(released, PEDAL, 'ENABLE')[-1] == 1
+
+
+def test_creeping_car_is_held_without_the_standstill_flag():
+  # The hybrid can creep at ~0.2 m/s and never set standstill. The hold must not wait for the flag.
+  creeping = Rig().apply(speed=.2, stopped=False, state='stopping', ticks=160)
+  assert field(creeping, BRAKE, 'COMPUTER_BRAKE_HYBRID')[-1] == HOLD_COUNTS
+  # openpilot is not stopping: no hold, even at the same speed
+  assert max(field(Rig().apply(speed=.2, stopped=False, state='pid', ticks=160), BRAKE, 'COMPUTER_BRAKE_HYBRID')) < 90
+
+
+def test_hold_fades_in_over_its_ramp():
+  counts = field(Rig().apply(speed=0., stopped=True, state='stopping', ticks=200), BRAKE, 'COMPUTER_BRAKE_HYBRID')
+  assert counts == sorted(counts)
+  full = counts.index(HOLD_COUNTS) * 2 * DT_NS * 1e-9  # the brake goes out every other frame
+  assert STANDSTILL_HOLD_RAMP_S - .1 <= full <= STANDSTILL_HOLD_RAMP_S + .1
+
+
+def test_hold_ramp_never_lowers_a_stronger_request():
+  rig = Rig()
+  braking = field(rig.apply(-2.5, speed=.4, state='stopping', ticks=100), BRAKE, 'COMPUTER_BRAKE_HYBRID')[-1]
+  assert braking > HOLD_COUNTS
+  stopped = rig.apply(-2.5, speed=0., stopped=True, state='stopping', ticks=100)
+  assert min(field(stopped, BRAKE, 'COMPUTER_BRAKE_HYBRID')) >= braking
+
+
+def test_angle_mode_clarity_keeps_the_brake_calibration():
+  def angle(_, sp):
+    sp.safetyParam |= SafetySP.MEPS_ANGLE
+
+  rig = Rig(alter_params=angle)
+  assert rig.ci.CC.keep_pcm_acc
+  assert field(rig.apply(-4., ticks=150), BRAKE, 'COMPUTER_BRAKE_HYBRID')[-1] > 255
 
 
 def test_disengage_clears_hold_before_next_rolling_stopping_request():
