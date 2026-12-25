@@ -76,6 +76,9 @@ class CarState(CarStateBase, CarStateExt):
     self.dynamic_v_cruise_units = bool(self.CP.flags & (HondaFlags.BOSCH_RADARLESS | HondaFlags.BOSCH_ALT_RADAR |
                                                         HondaFlags.BOSCH_CANFD | HondaFlags.BOSCH_TJA_CONTROL))
     self.cruise_setting = 0
+    self.scm_buttons_new = False  # the car sent SCM_BUTTONS in this update
+    self.scm_buttons_counter = 0
+    self.scm_buttons_nanos = 0
     self.v_cruise_pcm_prev = 0
 
     # When available we use cp.vl["CAR_SPEED"]["ROUGH_CAR_SPEED_2"] to populate vEgoCluster
@@ -143,6 +146,9 @@ class CarState(CarStateBase, CarStateExt):
     prev_cruise_setting = self.cruise_setting
     self.cruise_setting = cp.vl["SCM_BUTTONS"]["CRUISE_SETTING"]
     self.cruise_buttons = cp.vl["SCM_BUTTONS"]["CRUISE_BUTTONS"]
+    self.scm_buttons_new = len(cp.vl_all["SCM_BUTTONS"]["COUNTER"]) > 0
+    self.scm_buttons_counter = int(cp.vl["SCM_BUTTONS"]["COUNTER"])
+    self.scm_buttons_nanos = cp.ts_nanos["SCM_BUTTONS"]["COUNTER"]
     if self.CP.flags & (HondaFlags.BOSCH_RADARLESS | HondaFlags.BOSCH_CANFD):
       # The camera consumes SCM_BUTTONS content beyond the buttons (losing/zeroing this byte raises an
       # adaptive high beam error), so it must be echoed on frames sent in the SCM's place.
