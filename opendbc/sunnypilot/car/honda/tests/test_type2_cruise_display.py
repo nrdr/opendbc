@@ -78,6 +78,27 @@ def test_alternate_displays_and_blanking_unchanged(options, expected):
   assert hud_values(CAR.HONDA_PILOT, 70.4, options=options)["CRUISE_SPEED"] == expected
 
 
+@pytest.mark.parametrize("platform,mph,expected", [
+  (CAR.HONDA_CLARITY, 61, 98), (CAR.HONDA_CLARITY, 62, 99), (CAR.HONDA_CLARITY, 63, 101),
+  (CAR.HONDA_CIVIC, 62, 99), (CAR.HONDA_PILOT, 62, 100),
+])
+def test_packed_imperial_set_speed(platform, mph, expected):
+  cp = NS(carFingerprint=platform, flags=platform.config.flags)
+  hud = NS(leadDistanceBars=2, leadVisible=True)
+  stock = dict.fromkeys(("FCM_OFF", "FCM_OFF_2", "FCM_PROBLEM", "ICONS"), 0)
+
+  def frame(correct):
+    packer = CANPacker(DBC[platform][Bus.pt])
+    return hondacan.create_acc_hud(packer, 0, cp, True, 11., 17, hud, mph * CV.MPH_TO_KPH, False, stock, 1, True,
+                                    nrdr_options={"openpilot_kph_hud": correct})
+
+  addr, corrected, bus = frame(True)
+  orig_addr, original, orig_bus = frame(False)
+  assert (addr, bus) == (orig_addr, orig_bus) == (0x30c, 0)
+  assert (original[3], corrected[3]) == (round(mph * CV.MPH_TO_KPH), expected)
+  assert (corrected[:3], corrected[4:7], corrected[7] >> 4) == (original[:3], original[4:7], original[7] >> 4)
+
+
 def test_packed_pilot_frame_only_changes_display_byte_and_checksum(monkeypatch):
   platform = CAR.HONDA_PILOT
   cp = NS(carFingerprint=platform, flags=platform.config.flags)
